@@ -837,6 +837,7 @@ struct service *upnp_control_get_service(void) {
 
 void upnp_control_init(struct upnp_device *device) {
 	struct service *service = upnp_control_get_service();
+	pthread_mutex_lock(&control_mutex);
 
 	// Query the output backend, including an optional external ALSA mixer.
 	int is_muted = 0;
@@ -863,6 +864,7 @@ void upnp_control_init(struct upnp_device *device) {
 					   CONTROL_VAR_AAT_INSTANCE_ID);
 	UPnPLastChangeCollector_add_ignore(service->last_change,
 					   CONTROL_VAR_AAT_PRESET_NAME);
+	pthread_mutex_unlock(&control_mutex);
 }
 
 void upnp_control_register_variable_listener(variable_change_listener_t cb,

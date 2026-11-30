@@ -57,6 +57,12 @@ def run(renderer):
                 check(renderer.call(AVT, "GetTransportInfo", INSTANCE)["CurrentTransportStatus"],
                       "OK", "New URI resets error status")
                 play(renderer)
+                renderer.call(AVT, "SetAVTransportURI",
+                              {**INSTANCE, "CurrentURI": "unsupported-test-scheme://track",
+                               "CurrentURIMetaData": ""}, fault=703)
+                wait_state(renderer, "STOPPED", "ERROR_OCCURRED")
+                set_uri(renderer, base + "/test.wav")
+                play(renderer)
                 wait_state(renderer, "STOPPED", "OK", seconds=15)
                 print("PASS: HTTP error reported, subsequent PCM stream completed normally")
             finally:

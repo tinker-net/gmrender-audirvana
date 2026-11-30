@@ -591,9 +591,13 @@ static int set_avtransport_uri(struct action_event *event)
 		replace_current_uri_and_meta(uri, meta);
 	}
 
-	output_set_uri(uri, (requires_meta_update
-			     ? update_meta_from_stream
-			     : NULL));
+	if (output_set_uri(uri, requires_meta_update ? update_meta_from_stream : NULL) != 0) {
+		replace_var(TRANSPORT_VAR_TRANSPORT_STATUS, "ERROR_OCCURRED");
+		change_transport_state(TRANSPORT_STOPPED);
+		upnp_set_error(event, UPNP_TRANSPORT_E_READ_ERROR, "Unable to load transport URI");
+		service_unlock();
+		return -1;
+	}
 	change_transport_state(transport_state_);
 	service_unlock();
 
@@ -713,28 +717,18 @@ static gboolean parse_upnp_time(const char *value, gint64 *time) {
 // We constantly update the track time to event about it to our clients.
 static void *thread_update_track_time(void *userdata) {
 	(void)userdata;
-	const gint64 one_sec_unit = 1000000000LL;
 	char tbuf[32];
-	gint64 last_duration = -1, last_position = -1;
 	for (;;) {
 		usleep(500000);  // 500ms
 		service_lock();
 		gint64 duration, position;
 		const int pos_result = output_get_position(&duration, &position);
 		if (pos_result == 0 && transport_state_ != TRANSPORT_STOPPED && strlen(get_var(TRANSPORT_VAR_AV_URI)) > 0) {
-			if (duration != last_duration) {
-				print_upnp_time(tbuf, sizeof(tbuf), duration);
-				replace_var(TRANSPORT_VAR_CUR_TRACK_DUR, tbuf);
-				replace_var(TRANSPORT_VAR_CUR_MEDIA_DUR, tbuf);
-				last_duration = duration;
-			}
-			if (position / one_sec_unit != last_position) {
-				print_upnp_time(tbuf, sizeof(tbuf), position);
-				replace_var(TRANSPORT_VAR_REL_TIME_POS, tbuf);
-				last_position = position / one_sec_unit;
-			}
-		} else if (strlen(get_var(TRANSPORT_VAR_AV_URI)) == 0) {
-			last_duration = last_position = -1;
+			print_upnp_time(tbuf, sizeof(tbuf), duration);
+			replace_var(TRANSPORT_VAR_CUR_TRACK_DUR, tbuf);
+			replace_var(TRANSPORT_VAR_CUR_MEDIA_DUR, tbuf);
+			print_upnp_time(tbuf, sizeof(tbuf), position);
+			replace_var(TRANSPORT_VAR_REL_TIME_POS, tbuf);
 		}
 		service_unlock();
 	}
@@ -1078,6 +1072,7 @@ struct service *upnp_transport_get_service(void) {
 
 void upnp_transport_init(struct upnp_device *device) {
 	struct service *service = upnp_transport_get_service();
+	pthread_mutex_lock(&transport_mutex);
 	assert(service->last_change == NULL);
 	service->last_change =
 		UPnPLastChangeCollector_new(service->variable_container,
@@ -1093,6 +1088,7 @@ void upnp_transport_init(struct upnp_device *device) {
 					   TRANSPORT_VAR_REL_CTR_POS);
 	UPnPLastChangeCollector_add_ignore(service->last_change,
 					   TRANSPORT_VAR_ABS_CTR_POS);
+	pthread_mutex_unlock(&transport_mutex);
 
 	pthread_t thread;
 	pthread_create(&thread, NULL, thread_update_track_time, NULL);

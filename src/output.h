@@ -46,7 +46,7 @@ void output_dump_modules(void);
 
 int output_loop(void);
 
-void output_set_uri(const char *uri, output_update_meta_cb_t meta_info);
+int output_set_uri(const char *uri, output_update_meta_cb_t meta_info);
 void output_set_next_uri(const char *uri, const char *meta);
 
 int output_play(output_transition_cb_t done_callback);

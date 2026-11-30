@@ -148,6 +148,7 @@ static char *gs_pending_meta_ = NULL;
 static GMutex uri_lock_;
 static gboolean stream_seen_ = FALSE;
 static gboolean pending_started_ = FALSE;
+static gboolean pending_superseded_ = FALSE;
 static guint current_group_id_ = 0;
 static struct SongMetaData song_meta_;
 
@@ -162,6 +163,9 @@ static struct track_time_info last_known_time_ = {0, 0};
 
 /* Separate user intent from temporary GStreamer buffering states. */
 enum PlaybackIntent { INTENT_STOPPED, INTENT_PLAYING, INTENT_PAUSED };
+/* Make controller state changes atomic with respect to buffering decisions.
+ * The streaming thread only takes uri_lock_. */
+static GMutex playback_lock_;
 static gint playback_intent_ = INTENT_STOPPED;
 static gint uri_changed_ = TRUE;
 
@@ -176,9 +180,19 @@ static void clear_pending_locked(void) {
 	g_clear_pointer(&gs_pending_uri_, g_free);
 	g_clear_pointer(&gs_pending_meta_, g_free);
 	pending_started_ = FALSE;
+	pending_superseded_ = FALSE;
 }
 
-static int output_gstreamer_play(output_transition_cb_t callback) {
+/* Keep the controller's most recent queue entry across a pipeline reset. */
+static void restore_next_locked(void) {
+	if (!pending_superseded_ && !gs_next_uri_) {
+		gs_next_uri_ = g_steal_pointer(&gs_pending_uri_);
+		gs_next_meta_ = g_steal_pointer(&gs_pending_meta_);
+	}
+	clear_pending_locked();
+}
+
+static int play_locked(output_transition_cb_t callback) {
 	g_mutex_lock(&uri_lock_);
 	char *uri = g_strdup(gsuri_);
 	play_trans_callback_ = callback;
@@ -193,7 +207,7 @@ static int output_gstreamer_play(output_transition_cb_t callback) {
 			return -1;
 		}
 		g_mutex_lock(&uri_lock_);
-		clear_pending_locked();
+		restore_next_locked();
 		stream_seen_ = FALSE;
 		current_group_id_ = 0;
 		g_mutex_unlock(&uri_lock_);
@@ -212,30 +226,35 @@ static int output_gstreamer_play(output_transition_cb_t callback) {
 	return 0;
 }
 
+static int output_gstreamer_play(output_transition_cb_t callback) {
+	g_mutex_lock(&playback_lock_);
+	int result = play_locked(callback);
+	g_mutex_unlock(&playback_lock_);
+	return result;
+}
+
 static int output_gstreamer_stop(void) {
+	g_mutex_lock(&playback_lock_);
 	g_atomic_int_set(&playback_intent_, INTENT_STOPPED);
 	g_atomic_int_set(&uri_changed_, TRUE);
 	g_mutex_lock(&uri_lock_);
-	clear_pending_locked();
+	restore_next_locked();
 	stream_seen_ = FALSE;
 	g_mutex_unlock(&uri_lock_);
-	if (gst_element_set_state(player_, GST_STATE_READY) ==
-	    GST_STATE_CHANGE_FAILURE) {
-		return -1;
-	} else {
-		return 0;
-	}
+	GstStateChangeReturn result = gst_element_set_state(player_, GST_STATE_READY);
+	g_mutex_unlock(&playback_lock_);
+	return result == GST_STATE_CHANGE_FAILURE ? -1 : 0;
 }
 
 static int output_gstreamer_pause(void) {
+	g_mutex_lock(&playback_lock_);
+	gint previous_intent = g_atomic_int_get(&playback_intent_);
 	g_atomic_int_set(&playback_intent_, INTENT_PAUSED);
-	if (gst_element_set_state(player_, GST_STATE_PAUSED) ==
-	    GST_STATE_CHANGE_FAILURE) {
-		g_atomic_int_set(&playback_intent_, INTENT_PLAYING);
-		return -1;
-	} else {
-		return 0;
-	}
+	GstStateChangeReturn result = gst_element_set_state(player_, GST_STATE_PAUSED);
+	if (result == GST_STATE_CHANGE_FAILURE)
+		g_atomic_int_set(&playback_intent_, previous_intent);
+	g_mutex_unlock(&playback_lock_);
+	return result == GST_STATE_CHANGE_FAILURE ? -1 : 0;
 }
 
 static int output_gstreamer_seek(gint64 position_nanos) {
@@ -251,18 +270,20 @@ static void output_gstreamer_set_next_uri(const char *uri, const char *meta) {
 	Log_info("gstreamer", "Set next uri to '%s'", uri);
 	g_mutex_lock(&uri_lock_);
 	g_free(gs_next_uri_); g_free(gs_next_meta_);
+	pending_superseded_ = gs_pending_uri_ != NULL;
 	gs_next_uri_ = (uri && *uri) ? g_strdup(uri) : NULL;
 	gs_next_meta_ = gs_next_uri_ ? g_strdup(meta ? meta : "") : NULL;
 	g_mutex_unlock(&uri_lock_);
 }
 
-static void output_gstreamer_set_uri(const char *uri,
+static int output_gstreamer_set_uri(const char *uri,
 				     output_update_meta_cb_t meta_cb) {
 	Log_info("gstreamer", "Set uri to '%s'", uri);
+	g_mutex_lock(&playback_lock_);
 	g_mutex_lock(&uri_lock_);
 	g_free(gsuri_);
 	gsuri_ = (uri && *uri) ? g_strdup(uri) : NULL;
-	clear_pending_locked();
+	restore_next_locked();
 	g_mutex_unlock(&uri_lock_);
 	last_known_time_.duration = 0;
 	last_known_time_.position = 0;
@@ -270,11 +291,11 @@ static void output_gstreamer_set_uri(const char *uri,
 	meta_update_callback_ = meta_cb;
 	SongMetaData_clear(&song_meta_);
 
-	/* A cleared URI must never restart playbin with a NULL resource. */
-	if (!uri || !*uri) return;
-	// If already playing, update the playbin's URI
-	if (g_atomic_int_get(&playback_intent_) == INTENT_PLAYING)
-		output_gstreamer_play(play_trans_callback_);
+	int result = 0;
+	if (uri && *uri && g_atomic_int_get(&playback_intent_) == INTENT_PLAYING)
+		result = play_locked(play_trans_callback_);
+	g_mutex_unlock(&playback_lock_);
+	return result;
 }
 
 #if 0
@@ -404,6 +425,7 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
 				meta = gs_pending_meta_;
 				gs_pending_meta_ = NULL;
 				pending_started_ = FALSE;
+				pending_superseded_ = FALSE;
 				callback = play_trans_callback_;
 			}
 			stream_seen_ = TRUE;
@@ -463,7 +485,7 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
 			g_atomic_int_set(&uri_changed_, TRUE);
 			gst_element_set_state(player_, GST_STATE_READY);
 			g_mutex_lock(&uri_lock_);
-			clear_pending_locked();
+			restore_next_locked();
 			stream_seen_ = FALSE;
 			output_transition_cb_t callback = play_trans_callback_;
 			g_mutex_unlock(&uri_lock_);
@@ -505,22 +527,19 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
 		break;
 	}
 
-	case GST_MESSAGE_BUFFERING:
-        {
-                if (buffer_duration <= 0.0) break;  /* nothing to buffer */
-                if (g_atomic_int_get(&playback_intent_) != INTENT_PLAYING) break;
+	case GST_MESSAGE_BUFFERING: {
+		if (buffer_duration <= 0.0) break;
+		gint percent = 0;
+		gst_message_parse_buffering(msg, &percent);
 
-                gint percent = 0;
-                gst_message_parse_buffering (msg, &percent);
-
-
-                /* Pause playback until buffering is complete. */
-                if (percent < 100)
-                        gst_element_set_state(player_, GST_STATE_PAUSED);
-                else
-                        gst_element_set_state(player_, GST_STATE_PLAYING);
+		g_mutex_lock(&playback_lock_);
+		if (g_atomic_int_get(&playback_intent_) == INTENT_PLAYING) {
+			gst_element_set_state(player_, percent < 100
+					      ? GST_STATE_PAUSED : GST_STATE_PLAYING);
+		}
+		g_mutex_unlock(&playback_lock_);
 		break;
-        }
+	}
 	default:
 		/*
 		g_print("GStreamer: %s: unhandled message type %d (%s)\n",
