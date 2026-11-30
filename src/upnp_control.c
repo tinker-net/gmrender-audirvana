@@ -835,10 +835,8 @@ struct service *upnp_control_get_service(void) {
 	return &control_service_;
 }
 
-void upnp_control_init(struct upnp_device *device) {
-	struct service *service = upnp_control_get_service();
-	pthread_mutex_lock(&control_mutex);
-
+void upnp_control_read_initial_volume(void) {
+	upnp_control_get_service();
 	// Query the output backend, including an optional external ALSA mixer.
 	int is_muted = 0;
 	if (output_get_mute(&is_muted) == 0)
@@ -849,7 +847,11 @@ void upnp_control_init(struct upnp_device *device) {
 			 "control variables accordingly.", volume_fraction);
 		change_volume_decibel(20 * log(volume_fraction) / log(10));
 	}
+}
 
+void upnp_control_init(struct upnp_device *device) {
+	struct service *service = upnp_control_get_service();
+	pthread_mutex_lock(&control_mutex);
 	assert(service->last_change == NULL);
 	service->last_change =
 		UPnPLastChangeCollector_new(service->variable_container,

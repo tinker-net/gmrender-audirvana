@@ -122,8 +122,7 @@ through ALSA `hw_params` showing `DSD_U32_BE`, 88,200 Hz, stereo; and
 repeated switching between PCM and DSD worked without reported problems.
 These findings are specific to that setup.
 
-A minor known issue remains: the initial UPnP volume event may be sent
-before the stored volume is updated from the DAC mixer. Real-world
+Real-world
 gapless transitions, prolonged unattended use, recovery from arbitrary
 network interruptions, DoP on the physical DAC, and bit-perfect output
 at attenuated mixer volume are not fully validated.

@@ -4,7 +4,7 @@ on:
   push:
     branches: [master, audirvana-compat]
   pull_request:
-    branches: [master]
+    branches: [master, preview-0.2, audirvana-compat]
   workflow_dispatch:
 
 permissions:
