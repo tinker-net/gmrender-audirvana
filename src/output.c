@@ -147,10 +147,11 @@ int output_add_options(GOptionContext *ctx)
 	return 0;
 }
 
-void output_set_uri(const char *uri, output_update_meta_cb_t meta_cb) {
+int output_set_uri(const char *uri, output_update_meta_cb_t meta_cb) {
 	if (output_module && output_module->set_uri) {
-		output_module->set_uri(uri, meta_cb);
+		return output_module->set_uri(uri, meta_cb);
 	}
+	return -1;
 }
 void output_set_next_uri(const char *uri, const char *meta) {
 	if (output_module && output_module->set_next_uri) {

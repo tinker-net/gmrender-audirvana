@@ -659,7 +659,7 @@ static int set_volume_db(struct action_event *event) {
 	float decibel = volume_level_to_decibel(volume_decibel_to_level(units / 256.0f));
 	if (output_set_volume(exp(decibel / 20 * log(10)))) {
 		service_unlock();
-		upnp_set_error(event, 601, "Volume unavailable in fixed-volume mode");
+		upnp_set_error(event, 601, "Unable to set output volume");
 		return -1;
 	}
 	change_volume_decibel(decibel);
@@ -687,7 +687,7 @@ static int set_volume(struct action_event *event) {
 
 	if (output_set_volume(fraction)) {
 		service_unlock();
-		upnp_set_error(event, 601, "Volume unavailable in fixed-volume mode");
+		upnp_set_error(event, 601, "Unable to set output volume");
 		return -1;
 	}
 	change_volume(volume, db_volume);
@@ -835,9 +835,8 @@ struct service *upnp_control_get_service(void) {
 	return &control_service_;
 }
 
-void upnp_control_init(struct upnp_device *device) {
-	struct service *service = upnp_control_get_service();
-
+void upnp_control_read_initial_volume(void) {
+	upnp_control_get_service();
 	// Query the output backend, including an optional external ALSA mixer.
 	int is_muted = 0;
 	if (output_get_mute(&is_muted) == 0)
@@ -848,7 +847,11 @@ void upnp_control_init(struct upnp_device *device) {
 			 "control variables accordingly.", volume_fraction);
 		change_volume_decibel(20 * log(volume_fraction) / log(10));
 	}
+}
 
+void upnp_control_init(struct upnp_device *device) {
+	struct service *service = upnp_control_get_service();
+	pthread_mutex_lock(&control_mutex);
 	assert(service->last_change == NULL);
 	service->last_change =
 		UPnPLastChangeCollector_new(service->variable_container,
@@ -863,6 +866,7 @@ void upnp_control_init(struct upnp_device *device) {
 					   CONTROL_VAR_AAT_INSTANCE_ID);
 	UPnPLastChangeCollector_add_ignore(service->last_change,
 					   CONTROL_VAR_AAT_PRESET_NAME);
+	pthread_mutex_unlock(&control_mutex);
 }
 
 void upnp_control_register_variable_listener(variable_change_listener_t cb,

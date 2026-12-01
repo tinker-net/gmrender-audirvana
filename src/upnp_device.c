@@ -341,11 +341,11 @@ static int handle_action_request(struct upnp_device *priv,
 	// event implicitly when calling UPnPLastChangeCollector_finish() below.
 	// It would be good to enqueue the upnp_device_notify() after
 	// the action event is finished.
-	if (event_service->last_change) {
-		pthread_mutex_lock(event_service->service_mutex);
-		UPnPLastChangeCollector_start(event_service->last_change);
-		pthread_mutex_unlock(event_service->service_mutex);
-	}
+	pthread_mutex_lock(event_service->service_mutex);
+	struct upnp_last_change_collector *collector = event_service->last_change;
+	if (collector)
+		UPnPLastChangeCollector_start(collector);
+	pthread_mutex_unlock(event_service->service_mutex);
 
 #ifdef ENABLE_ACTION_LOGGING
 	{
@@ -418,9 +418,9 @@ static int handle_action_request(struct upnp_device *priv,
 		UpnpActionRequest_set_ErrCode(ar_event, UPNP_SOAP_E_ACTION_FAILED);
 	}
 
-	if (event_service->last_change) {   // See comment above.
+	if (collector) {   // Match the collector captured before the action.
 		pthread_mutex_lock(event_service->service_mutex);
-		UPnPLastChangeCollector_finish(event_service->last_change);
+		UPnPLastChangeCollector_finish(collector);
 		pthread_mutex_unlock(event_service->service_mutex);
 	}
 	return 0;

@@ -3,6 +3,7 @@
 import argparse
 import functools
 import http.server
+import socket
 import tempfile
 import threading
 import time
@@ -42,7 +43,48 @@ def run(renderer):
             wav.setsampwidth(2)
             wav.setframerate(44100)
             wav.writeframes(bytes(44100 * 4 * 3))
-        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+        with wave.open(str(Path(directory) / "long.wav"), "wb") as wav:
+            wav.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(44100 * 4 * 8))
+        payload = (Path(directory) / "long.wav").read_bytes()
+        byte_ranges = {"/interrupted.wav": [], "/seek.wav": []}
+        interrupted = False
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def do_GET(self):
+                nonlocal interrupted
+                if self.path not in byte_ranges:
+                    try:
+                        super().do_GET()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                range_header = self.headers.get("Range")
+                start = 0
+                if range_header:
+                    start = int(range_header.removeprefix("bytes=").split("-", 1)[0])
+                    byte_ranges[self.path].append(start)
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(payload)-1}/{len(payload)}")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(payload) - start))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                try:
+                    if self.path == "/interrupted.wav" and not interrupted and start == 0:
+                        interrupted = True
+                        self.wfile.write(payload[:65536])
+                        self.wfile.flush()
+                        self.connection.shutdown(socket.SHUT_WR)
+                        self.close_connection = True
+                    else:
+                        self.wfile.write(payload[start:])
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        handler = functools.partial(Handler, directory=directory)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -57,8 +99,43 @@ def run(renderer):
                 check(renderer.call(AVT, "GetTransportInfo", INSTANCE)["CurrentTransportStatus"],
                       "OK", "New URI resets error status")
                 play(renderer)
+                renderer.call(AVT, "SetAVTransportURI",
+                              {**INSTANCE, "CurrentURI": "unsupported-test-scheme://track",
+                               "CurrentURIMetaData": ""}, fault=703)
+                wait_state(renderer, "STOPPED", "ERROR_OCCURRED")
+                set_uri(renderer, base + "/test.wav")
+                play(renderer)
                 wait_state(renderer, "STOPPED", "OK", seconds=15)
                 print("PASS: HTTP error reported, subsequent PCM stream completed normally")
+
+                set_uri(renderer, base + "/interrupted.wav")
+                play(renderer)
+                wait_state(renderer, "STOPPED", "OK")
+                assert interrupted and any(offset > 0 for offset in byte_ranges["/interrupted.wav"])
+                print("PASS: renderer completes WAV playback after resuming an interrupted HTTP response")
+
+                set_uri(renderer, base + "/seek.wav")
+                play(renderer)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    position = renderer.call(AVT, "GetPositionInfo", INSTANCE)
+                    if position["TrackDuration"] == "0:00:08":
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError("WAV duration unavailable before seek")
+                renderer.call(AVT, "Seek", {**INSTANCE, "Unit": "REL_TIME", "Target": "0:00:05"})
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    position = renderer.call(AVT, "GetPositionInfo", INSTANCE)
+                    if position["RelTime"] in {"0:00:06", "0:00:07", "0:00:08"}:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(f"Playback did not advance from the seek target: {position}")
+                assert any(offset > 0 for offset in byte_ranges["/seek.wav"])
+                wait_state(renderer, "STOPPED", "OK")
+                print("PASS: WAV seek uses a byte range and playback advances from the target")
             finally:
                 renderer.call(AVT, "Stop", INSTANCE)
                 set_uri(renderer, "")

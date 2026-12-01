@@ -4,7 +4,7 @@ on:
   push:
     branches: [master, audirvana-compat]
   pull_request:
-    branches: [master]
+    branches: [master, preview-0.2, audirvana-compat]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,10 @@ jobs:
           ./autogen.sh
           ./configure
           make -j2
+      - name: Verify ALSA mixer recovery after disconnect
+        run: |
+          cc -Wall -Wextra -Werror -Isrc -o /tmp/alsa-reconnect tests/alsa_reconnect.c src/alsa_volume.c $(pkg-config --cflags --libs alsa) -lm
+          /tmp/alsa-reconnect
       - name: Verify DSD and DoP output bytes
         run: |
           cc -Wall -Wextra -o /tmp/dsd-vectors tests/dsd_vectors.c src/dsd_output.c $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-base-1.0)
