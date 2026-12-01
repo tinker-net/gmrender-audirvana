@@ -659,7 +659,7 @@ static int set_volume_db(struct action_event *event) {
 	float decibel = volume_level_to_decibel(volume_decibel_to_level(units / 256.0f));
 	if (output_set_volume(exp(decibel / 20 * log(10)))) {
 		service_unlock();
-		upnp_set_error(event, 601, "Volume unavailable in fixed-volume mode");
+		upnp_set_error(event, 601, "Unable to set output volume");
 		return -1;
 	}
 	change_volume_decibel(decibel);
@@ -687,7 +687,7 @@ static int set_volume(struct action_event *event) {
 
 	if (output_set_volume(fraction)) {
 		service_unlock();
-		upnp_set_error(event, 601, "Volume unavailable in fixed-volume mode");
+		upnp_set_error(event, 601, "Unable to set output volume");
 		return -1;
 	}
 	change_volume(volume, db_volume);
