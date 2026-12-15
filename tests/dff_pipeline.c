@@ -19,8 +19,22 @@ static void test_dff(const char *uri, gboolean dop) {
     g_object_set(player,"flags",0x02 | 0x20,"audio-sink",bin,"uri",uri,NULL);
     gst_object_unref(bin);
     g_assert_cmpint(gst_element_set_state(player,GST_STATE_PLAYING),!=,GST_STATE_CHANGE_FAILURE);
-    GstSample *sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink),10*GST_SECOND);
-    if (!sample) {
+    GByteArray *audio = g_byte_array_new();
+    const gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+    while (g_get_monotonic_time() < deadline) {
+        GstSample *sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), GST_SECOND / 4);
+        if (!sample) {
+            if (gst_app_sink_is_eos(GST_APP_SINK(sink))) break;
+            continue;
+        }
+        GstMapInfo map;
+        GstBuffer *buffer = gst_sample_get_buffer(sample);
+        g_assert_true(gst_buffer_map(buffer, &map, GST_MAP_READ));
+        g_byte_array_append(audio, map.data, map.size);
+        gst_buffer_unmap(buffer, &map);
+        gst_sample_unref(sample);
+    }
+    if (!gst_app_sink_is_eos(GST_APP_SINK(sink))) {
         GstBus *bus = gst_element_get_bus(player);
         GstMessage *msg = gst_bus_pop_filtered(bus,GST_MESSAGE_ERROR);
         if (msg) {
@@ -30,18 +44,20 @@ static void test_dff(const char *uri, gboolean dop) {
             g_error_free(error); g_free(debug); gst_message_unref(msg);
         }
         gst_object_unref(bus);
-        g_error("No DFF output sample");
+        g_error("DFF did not play to the end (%u output bytes)", audio->len);
     }
     const guint8 be[] = {0x10,0x11,0x12,0x13,0x20,0x21,0x22,0x23};
     const guint8 dp[] = {0,0x11,0x10,0x05,0,0x21,0x20,0x05,0,0x13,0x12,0xfa,0,0x23,0x22,0xfa};
     const guint8 *expected = dop ? dp : be;
     gsize count = dop ? sizeof(dp) : sizeof(be);
-    GstMapInfo map;
-    g_assert_true(gst_buffer_map(gst_sample_get_buffer(sample),&map,GST_MAP_READ));
-    g_assert_cmpuint(map.size,>=,count);
-    g_assert_cmpmem(map.data,count,expected,count);
-    gst_buffer_unmap(gst_sample_get_buffer(sample),&map);
-    gst_sample_unref(sample);
+    const guint8 be_tail[] = {0x10,0x69,0x69,0x69,0x20,0x69,0x69,0x69};
+    const guint8 dp_tail[] = {0,0x69,0x10,0x05,0,0x69,0x20,0x05};
+    const gsize payload = 8820 * count;
+    g_assert_cmpuint(audio->len, ==, payload + sizeof(be_tail));
+    for (gsize offset = 0; offset < payload; offset += count)
+        g_assert_cmpmem(audio->data + offset, count, expected, count);
+    g_assert_cmpmem(audio->data + payload, sizeof(be_tail), dop ? dp_tail : be_tail, sizeof(be_tail));
+    g_byte_array_unref(audio);
     gst_element_set_state(player,GST_STATE_NULL);
     gst_object_unref(player);
 }

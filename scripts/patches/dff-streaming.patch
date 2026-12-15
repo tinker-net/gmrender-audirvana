@@ -1,0 +1,100 @@
+--- a/src/gstdsdchunkparse.cpp
++++ b/src/gstdsdchunkparse.cpp
+@@ -369,6 +369,24 @@
+ 
+ 	guint64 chunk_payload_begin_pos = gst_dsd_media_parse_get_current_byte_position(parse);
+ 
++	if (priv->chunk_stack->depth() == 0 &&
++	    chunk_fourcc == GST_MAKE_FOURCC('F', 'R', 'M', '8')) {
++		guint64 upstream_size;
++		if (gst_dsd_media_parse_get_upstream_size(parse, &upstream_size) &&
++		    upstream_size > chunk_payload_begin_pos)
++			chunk_size = upstream_size - chunk_payload_begin_pos;
++	} else if (priv->chunk_stack->depth() == 1 &&
++	           chunk_fourcc == GST_MAKE_FOURCC('D', 'S', 'D', ' ')) {
++		const Chunk *form = priv->chunk_stack->get_current_chunk();
++		if (form && form->fourcc == GST_MAKE_FOURCC('F', 'R', 'M', '8') &&
++		    form->payload_end_pos > chunk_payload_begin_pos &&
++		    (!chunk_size || chunk_size == 0x7fffffffu || chunk_size == 0xffffffffu ||
++		     chunk_size == G_MAXINT64 || chunk_size == G_MAXUINT64)) {
++			// A provisional audio size extends to the end of the form.
++			chunk_size = form->payload_end_pos - chunk_payload_begin_pos;
++		}
++	}
++
+ 	// Sometimes, chunk sizes do not include the padding byte at the end, and
+ 	// then they are odd. But sometimes, they do, and then they are even. To
+ 	// deal with both, increment the chunk size if it is odd. This is used
+--- a/src/gstdffparse.cpp
++++ b/src/gstdffparse.cpp
+@@ -631,6 +631,8 @@
+ 
+ 	GST_BUFFER_PTS(output_buffer) = pts;
+ 	GST_BUFFER_DURATION(output_buffer) = GST_CLOCK_DIFF(pts, next_pts);
++	if (self->current_index + num_indices_in_buffer == self->total_num_indices)
++		GST_BUFFER_FLAG_SET(output_buffer, GST_BUFFER_FLAG_MARKER);
+ 
+ 	*output = output_buffer;
+ 
+@@ -761,16 +763,8 @@
+ 	// Query the upstream size in bytes as a safeguard in case
+ 	// the FRM8 chunk's specified length is incorrect. Also,
+ 	// other chunk parsers will need this size for their processing.
+-	if (!gst_dsd_media_parse_get_upstream_size(parse, &(self->upstream_size))) {
+-		GST_ELEMENT_ERROR(
+-			self,
+-			STREAM,
+-			FAILED,
+-			("Could not get size of the DFF medium."),
+-			("upstream bytes duration query failed; cannot get size of DFF media")
+-		);
+-		return GST_FLOW_ERROR;
+-	}
++	if (!gst_dsd_media_parse_get_upstream_size(parse, &(self->upstream_size)))
++		self->upstream_size = chunk.payload_end_pos;
+ 
+ 	// DFF media with less than 12 bytes cannot exist,
+ 	// since that is the size of a chunk header.
+@@ -1533,7 +1527,9 @@
+ 	// bytes will be smaller than that size. This is therefore an indicator
+ 	// that the DSD data is truncated.
+ 	guint64 payload_size = chunk.size;
+-	guint64 num_available_bytes = self->upstream_size - gst_dsd_media_parse_get_current_byte_position(parse);
++	const auto payload_position = gst_dsd_media_parse_get_current_byte_position(parse);
++	guint64 num_available_bytes = self->upstream_size > payload_position
++		? self->upstream_size - payload_position : 0;
+ 	bool data_truncated = false;
+ 
+ 	if (G_UNLIKELY(num_available_bytes < *(self->prop_data.num_channels))) {
+--- a/src/gstdsdmediaparse.cpp
++++ b/src/gstdsdmediaparse.cpp
+@@ -3038,13 +3038,7 @@
+ 	ScopeGuard guard([&]() { gst_query_unref(duration_query); });
+ 
+ 	if (!gst_pad_peer_query(priv->sinkpad, duration_query)) {
+-		GST_ELEMENT_ERROR(
+-			parse,
+-			STREAM,
+-			FAILED,
+-			("Internal dataflow error."),
+-			("upstream bytes duration query failed; cannot get size of media")
+-		);
++		GST_DEBUG_OBJECT(parse, "upstream does not report media size in bytes");
+ 		return false;
+ 	}
+ 
+@@ -3065,13 +3059,7 @@
+ 	}
+ 
+ 	if (G_UNLIKELY(duration < 0)) {
+-		GST_ELEMENT_ERROR(
+-			parse,
+-			STREAM,
+-			FAILED,
+-			("Internal dataflow error."),
+-			("a negative upstream duration %" G_GINT64_FORMAT " is invalid", duration)
+-		);
++		GST_DEBUG_OBJECT(parse, "upstream bytes duration is unknown");
+ 		return false;
+ 	}
+ 

@@ -19,7 +19,7 @@ sudo apt-get install -y git build-essential autoconf automake libtool pkg-config
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-alsa \
   gstreamer1.0-tools alsa-utils libasound2-dev
 if [ "$mode" != off ]; then
-  sudo apt-get install -y libgstreamer-plugins-base1.0-dev meson ninja-build g++
+  sudo apt-get install -y libgstreamer-plugins-base1.0-dev meson ninja-build g++ patch
   pkg-config --atleast-version=1.24 gstreamer-audio-1.0 || {
     echo "Native/DoP mode requires GStreamer 1.24 or newer (Debian Trixie recommended)." >&2
     exit 1

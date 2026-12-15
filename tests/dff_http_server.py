@@ -11,14 +11,17 @@ from pathlib import Path
 
 class RangeHandler(http.server.BaseHTTPRequestHandler):
     file: Path = None
+    provisional: Path = None
 
     def respond(self, head=False):
-        if self.path != "/gmrender-fixture.dff":
+        stream_only = self.path == "/streamed.dff"
+        fixture = self.provisional if self.path == "/provisional.dff" else self.file
+        if self.path not in ("/gmrender-fixture.dff", "/streamed.dff", "/provisional.dff") or not fixture:
             self.send_error(404)
             return
-        length = self.file.stat().st_size
+        length = fixture.stat().st_size
         low, high = 0, length - 1
-        requested = self.headers.get("Range")
+        requested = None if stream_only else self.headers.get("Range")
         if requested:
             if not requested.startswith("bytes=") or "," in requested:
                 self.send_error(400)
@@ -48,13 +51,14 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
                 return
         self.send_response(206 if requested else 200)
         self.send_header("Content-Type", "audio/dff")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(high - low + 1))
+        if not stream_only:
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(high - low + 1))
         if requested:
             self.send_header("Content-Range", f"bytes {low}-{high}/{length}")
         self.end_headers()
         if not head:
-            with self.file.open("rb") as stream:
+            with fixture.open("rb") as stream:
                 stream.seek(low)
                 remaining = high - low + 1
                 while remaining:
@@ -74,8 +78,10 @@ class RangeHandler(http.server.BaseHTTPRequestHandler):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("filename")
+    ap.add_argument("--provisional", type=Path)
     ap.add_argument("--port", type=int, default=49801)
     args = ap.parse_args()
     RangeHandler.file = Path(args.filename)
+    RangeHandler.provisional = args.provisional
     with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), RangeHandler) as server:
         server.serve_forever()

@@ -2,7 +2,7 @@ name: Build and UPnP smoke test
 
 on:
   push:
-    branches: [master, audirvana-compat]
+    branches: [master, audirvana-compat, fix/audirvana-dsd-streaming]
   pull_request:
     branches: [master, preview-0.2, audirvana-compat]
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
       - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential autoconf automake libtool pkg-config libglib2.0-dev libupnp-dev libgstreamer1.0-dev libasound2-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools meson ninja-build g++ gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+          sudo apt-get install -y build-essential autoconf automake libtool pkg-config libglib2.0-dev libupnp-dev libgstreamer1.0-dev libasound2-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools meson ninja-build g++ patch gstreamer1.0-plugins-base gstreamer1.0-plugins-good
       - name: Check installation and switcher shell syntax
         run: sh -n scripts/install-pi.sh scripts/switch-renderer.sh scripts/install-dsd-parser.sh
       - name: Build renderer
@@ -41,13 +41,16 @@ jobs:
           sh scripts/install-dsd-parser.sh "$RUNNER_TEMP/gmrender-dsd"
           export GST_PLUGIN_PATH="$RUNNER_TEMP/gmrender-dsd/lib/gstreamer-1.0"
           python3 tests/make_dff.py /tmp/gmrender-fixture.dff
+          python3 tests/make_dff.py /tmp/gmrender-provisional.dff --provisional
           cc -Wall -Wextra -o /tmp/dff-pipeline tests/dff_pipeline.c src/dsd_output.c $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-base-1.0)
           /tmp/dff-pipeline file:///tmp/gmrender-fixture.dff
-          python3 tests/dff_http_server.py /tmp/gmrender-fixture.dff --port=49801 > /tmp/dff-http.log 2>&1 &
+          python3 tests/dff_http_server.py /tmp/gmrender-fixture.dff --provisional /tmp/gmrender-provisional.dff --port=49801 > /tmp/dff-http.log 2>&1 &
           http_pid=$!
           trap 'kill "$http_pid" 2>/dev/null || true; cat /tmp/dff-http.log' EXIT
           for i in $(seq 1 20); do curl -fsSI http://127.0.0.1:49801/gmrender-fixture.dff >/dev/null && break; sleep 1; done
           /tmp/dff-pipeline http://127.0.0.1:49801/gmrender-fixture.dff
+          /tmp/dff-pipeline http://127.0.0.1:49801/streamed.dff
+          /tmp/dff-pipeline http://127.0.0.1:49801/provisional.dff
       - name: Run SOAP regression tests using a disposable renderer
         shell: bash
         run: |

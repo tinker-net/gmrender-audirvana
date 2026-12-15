@@ -24,7 +24,7 @@ before switching; do **not** assume `gmediarender.service` exists.
 ## Install once (Debian / DietPi with GStreamer >= 1.24 for DSD)
 
 ```sh
-git clone -b preview-0.2 https://github.com/tinker-net/gmrender-audirvana.git
+git clone -b fix/audirvana-dsd-streaming https://github.com/tinker-net/gmrender-audirvana.git
 cd gmrender-audirvana
 sh scripts/install-pi.sh "hw:CARD=D10s,DEV=0" native
 ```
@@ -111,8 +111,10 @@ a renderer it does not own.
 ## Current verification scope (23 November 2026)
 
 Automated CI covers compilation, SOAP/control responses, PCM test playback,
-URI transitions, HTTP error reporting and simulated native DSD/DoP paths
-(including DFF over HTTP with Range support).
+URI transitions, HTTP error reporting and simulated native DSD/DoP paths.
+The DFF tests compare output through end of stream for a local file, an HTTP
+source with byte ranges, an HTTP source without a reported length, and a
+source with provisional DFF lengths.
 
 **Hands-on testing on a Raspberry Pi running DietPi/Debian Trixie and a
 Topping D10s USB DAC with Audirvāna Studio:**

@@ -114,19 +114,37 @@ static gboolean convert_size(GstBaseTransform *base, GstPadDirection direction,
     (void)base;
     gboolean dsd = gst_structure_has_name(gst_caps_get_structure(caps,0),"audio/x-dsd");
     gboolean other_dsd = gst_structure_has_name(gst_caps_get_structure(othercaps,0),"audio/x-dsd");
-    if (dsd == other_dsd) { *othersize = size; return TRUE; }
+	if (dsd == other_dsd && (!dsd || direction == GST_PAD_SRC)) {
+		*othersize = size;
+		return TRUE;
+	}
+	if (dsd && other_dsd) {
+		const char *format = gst_structure_get_string(gst_caps_get_structure(othercaps,0),"format");
+		if (!format || size % 2) return FALSE;
+		const gsize stride = g_str_has_prefix(format,"DSDU32") ? 8 :
+		                     g_str_has_prefix(format,"DSDU16") ? 4 : 2;
+		const gsize padding = (stride - size % stride) % stride;
+		if (size > G_MAXSIZE - padding) return FALSE;
+		*othersize = size + padding;
+		return TRUE;
+	}
     const char *format = gst_structure_get_string(gst_caps_get_structure(dsd ? othercaps : caps,0),"format");
     if (!format) return FALSE;
     guint width = !strcmp(format,"S24LE") ? 3 : 4;
     if ((direction == GST_PAD_SINK && !dsd) || (direction == GST_PAD_SRC && dsd)) return FALSE;
     if (dsd) {
-        if (size % 4 || size / 4 > G_MAXSIZE / (2 * width)) return FALSE;
-        *othersize = size / 4 * 2 * width;
+		const gsize frames = size / 4 + (size % 4 != 0);
+		if (size % 2 || frames > G_MAXSIZE / (2 * width)) return FALSE;
+		*othersize = frames * 2 * width;
     } else {
         if (size % (2 * width)) return FALSE;
         *othersize = size / (2 * width) * 4;
     }
     return TRUE;
+}
+
+static guint8 dsd_byte(const GstMapInfo *input, gsize offset) {
+	return offset < input->size ? input->data[offset] : 0x69;
 }
 
 static GstFlowReturn convert_buffer(GstBaseTransform *base, GstBuffer *in, GstBuffer *out) {
@@ -137,8 +155,9 @@ static GstFlowReturn convert_buffer(GstBaseTransform *base, GstBuffer *in, GstBu
     GstFlowReturn rc = GST_FLOW_OK;
     guint group = self->dop ? 2 : self->width;
     guint stride = group * 2, output_stride = self->width * 2;
-    if (!self->converting || !stride || a.size % stride || b.size != a.size / stride * output_stride) {
-        /* Never discard or reinterpret incomplete DSD words as PCM. */
+	if (!self->converting || !stride || a.size % 2 ||
+	    (a.size % stride && !GST_BUFFER_FLAG_IS_SET(in, GST_BUFFER_FLAG_MARKER)) ||
+	    b.size != (a.size / stride + (a.size % stride != 0)) * output_stride) {
         GST_ELEMENT_ERROR(self, STREAM, FORMAT, ("Unaligned DSD buffer"), ("input size %" G_GSIZE_FORMAT, a.size));
         rc = GST_FLOW_ERROR;
         goto finish;
@@ -148,7 +167,7 @@ static GstFlowReturn convert_buffer(GstBaseTransform *base, GstBuffer *in, GstBu
         for (guint ch = 0; ch < 2; ++ch) {
             guint8 *dst = b.data + o + ch * self->width;
             if (self->dop) {
-                const guint8 first = a.data[i+ch], second = a.data[i+2+ch];
+				const guint8 first = dsd_byte(&a, i+ch), second = dsd_byte(&a, i+2+ch);
                 if (self->width == 4 && self->little_endian) {
                     dst[0] = 0; dst[1] = second; dst[2] = first; dst[3] = self->marker;
                 } else {
@@ -157,7 +176,7 @@ static GstFlowReturn convert_buffer(GstBaseTransform *base, GstBuffer *in, GstBu
                 }
             } else {
                 for (guint j = 0; j < group; ++j)
-                    dst[j] = a.data[i+2*(self->little_endian ? group-1-j : j)+ch];
+					dst[j] = dsd_byte(&a, i+2*(self->little_endian ? group-1-j : j)+ch);
             }
         }
         if (self->dop) self->marker = self->marker == 0x05 ? 0xfa : 0x05;
