@@ -36,6 +36,8 @@ jobs:
           cc -Wall -Wextra -o /tmp/dsd-vectors tests/dsd_vectors.c src/dsd_output.c $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-base-1.0)
           /tmp/dsd-vectors
       - name: Test real DFF parsing and DSD/DoP playback pipeline
+        env:
+          G_DEBUG: fatal-criticals
         run: |
           mkdir -p "$RUNNER_TEMP/gmrender-dsd"
           sh scripts/install-dsd-parser.sh "$RUNNER_TEMP/gmrender-dsd"
