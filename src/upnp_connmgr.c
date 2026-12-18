@@ -315,6 +315,12 @@ int connmgr_init(const char* mime_filter_string) {
 	// Parse MIME filter into separate fields
 	mime_type_filters_t mime_filter = connmgr_parse_mime_filter_string(mime_filter_string);
 
+	/* Audirvana only sends audio. Unless the filter names its own roots,
+	 * advertise only audio types instead of every video, image and subtitle
+	 * type GStreamer can parse. '+type' and '-type' entries still apply. */
+	if (mime_filter.allowed_roots == NULL)
+		mime_filter.allowed_roots = g_slist_prepend(NULL, strdup("audio"));
+
 	// Filter MIME types by root
 	connmgr_filter_mime_type_root(&mime_filter);
 

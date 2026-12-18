@@ -97,7 +97,11 @@ def run(renderer):
     check(renderer.scpd(avt)["SetPlayMode"]["NewPlayMode"], "in", "SetPlayMode SCPD")
     check(renderer.scpd(rcs)["GetVolumeDB"]["CurrentVolume"], "out", "GetVolumeDB SCPD")
     check(renderer.call(cm, "GetCurrentConnectionIDs")["ConnectionIDs"], "0", "Connection IDs")
-    assert "Sink" in renderer.call(cm, "GetProtocolInfo")
+    sink = renderer.call(cm, "GetProtocolInfo")["Sink"].split(",")
+    mimes = [entry.split(":")[2] for entry in sink]
+    assert mimes and all(m.startswith("audio/") for m in mimes), f"non-audio Sink types: {mimes}"
+    for required in ("audio/wav", "audio/x-flac"):
+        assert required in mimes, f"{required} missing from Sink"
     av("SetPlayMode", NewPlayMode="NORMAL")
     check(av("GetTransportSettings")["PlayMode"], "NORMAL", "Play mode")
     check(av("GetTransportSettings")["RecQualityMode"], "NOT_IMPLEMENTED", "Record quality")
