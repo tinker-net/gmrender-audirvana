@@ -1,0 +1,76 @@
+name: Build and UPnP smoke test
+
+on:
+  push:
+    branches: [master, audirvana-compat, fix/audirvana-dsd-streaming]
+  pull_request:
+    branches: [master, preview-0.2, audirvana-compat]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential autoconf automake libtool pkg-config libglib2.0-dev libupnp-dev libgstreamer1.0-dev libasound2-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools meson ninja-build g++ patch gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      - name: Check installation and switcher shell syntax
+        run: sh -n scripts/install-pi.sh scripts/switch-renderer.sh scripts/install-dsd-parser.sh
+      - name: Build renderer
+        run: |
+          ./autogen.sh
+          ./configure
+          make -j2
+      - name: Verify ALSA mixer recovery after disconnect
+        run: |
+          cc -Wall -Wextra -Werror -Isrc -o /tmp/alsa-reconnect tests/alsa_reconnect.c src/alsa_volume.c $(pkg-config --cflags --libs alsa) -lm
+          /tmp/alsa-reconnect
+      - name: Verify DSD and DoP output bytes
+        run: |
+          cc -Wall -Wextra -o /tmp/dsd-vectors tests/dsd_vectors.c src/dsd_output.c $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-base-1.0)
+          /tmp/dsd-vectors
+      - name: Test real DFF parsing and DSD/DoP playback pipeline
+        env:
+          G_DEBUG: fatal-criticals
+        run: |
+          mkdir -p "$RUNNER_TEMP/gmrender-dsd"
+          sh scripts/install-dsd-parser.sh "$RUNNER_TEMP/gmrender-dsd"
+          export GST_PLUGIN_PATH="$RUNNER_TEMP/gmrender-dsd/lib/gstreamer-1.0"
+          python3 tests/make_dff.py /tmp/gmrender-fixture.dff
+          python3 tests/make_dff.py /tmp/gmrender-provisional.dff --provisional
+          cc -Wall -Wextra -o /tmp/dff-pipeline tests/dff_pipeline.c src/dsd_output.c $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-base-1.0)
+          /tmp/dff-pipeline file:///tmp/gmrender-fixture.dff
+          python3 tests/dff_http_server.py /tmp/gmrender-fixture.dff --provisional /tmp/gmrender-provisional.dff --port=49801 > /tmp/dff-http.log 2>&1 &
+          http_pid=$!
+          trap 'kill "$http_pid" 2>/dev/null || true; cat /tmp/dff-http.log' EXIT
+          for i in $(seq 1 20); do curl -fsSI http://127.0.0.1:49801/gmrender-fixture.dff >/dev/null && break; sleep 1; done
+          /tmp/dff-pipeline http://127.0.0.1:49801/gmrender-fixture.dff
+          /tmp/dff-pipeline http://127.0.0.1:49801/streamed.dff
+          /tmp/dff-pipeline http://127.0.0.1:49801/provisional.dff
+      - name: Run SOAP regression tests using a disposable renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+          iface=$(ip -4 route show default | awk 'NR==1 {print $5}')
+          address=$(ip -4 -o addr show dev "$iface" scope global | awk 'NR==1 {split($4, a, "/"); print a[1]}')
+          test -n "$address"
+          ./src/gmediarender --interface-name="$iface" --port=49494 --friendly-name="CI-test-renderer" --uuid=00000000-0000-4000-8000-000000000001 --gstout-audiopipe="fakesink sync=true" --logfile=stdout > renderer.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; cat renderer.log' EXIT
+          base="http://$address:49494"
+          for i in $(seq 1 30); do
+            if curl --noproxy '*' -fsS "$base/upnp/rendertransportSCPD.xml" >/dev/null; then
+              break
+            fi
+            kill -0 "$pid"
+            sleep 1
+          done
+          NO_PROXY="$address" no_proxy="$address" python3 tests/upnp_smoke.py "$base" --test-instance
+          NO_PROXY="$address,127.0.0.1" no_proxy="$address,127.0.0.1" python3 tests/http_pcm_smoke.py "$base" --test-instance
+          NO_PROXY="$address,127.0.0.1" no_proxy="$address,127.0.0.1" python3 tests/gapless_smoke.py "$base" --test-instance

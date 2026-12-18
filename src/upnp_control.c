@@ -31,6 +31,7 @@
 #  define _GNU_SOURCE         /* See feature_test_macros(7) */
 #endif
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -112,8 +113,7 @@ static const char *aat_presetnames[] =
 static const char *aat_channels[] =
 {
 	"Master",
-	"LF",
-	"RF",
+	// Only Master is implemented by the output module.
 	//"CF",
 	//"LFE",
 	//"LS",
@@ -531,30 +531,72 @@ static int get_vertical_keystone(struct action_event *event)
 				   "CurrentVerticalKeystone");
 }
 
+static int validate_audio_channel(struct action_event *event) {
+	const char *instance = upnp_get_string(event, "InstanceID");
+	if (instance == NULL) return -1;
+	if (strcmp(instance, "0") != 0) {
+		upnp_set_error(event, 702, "Invalid InstanceID");
+		return -1;
+	}
+	const char *channel = upnp_get_string(event, "Channel");
+	if (channel == NULL) return -1;
+	if (strcmp(channel, "Master") != 0) {
+		upnp_set_error(event, UPNP_SOAP_E_INVALID_ARGS, "Unsupported Channel");
+		return -1;
+	}
+	return 0;
+}
+
+static int read_integer_argument(struct action_event *event, const char *name,
+                                 long *result) {
+	const char *value = upnp_get_string(event, name);
+	if (value == NULL) return -1;
+	char *end;
+	errno = 0;
+	long number = strtol(value, &end, 10);
+	if (errno == ERANGE || end == value || *end != '\0') {
+		upnp_set_error(event, UPNP_SOAP_E_INVALID_ARGS, "Invalid %s", name);
+		return -1;
+	}
+	*result = number;
+	return 0;
+}
+
 static int get_mute(struct action_event *event)
 {
-	/* FIXME - Channel */
+	if (validate_audio_channel(event)) return -1;
 	return cmd_obtain_variable(event, CONTROL_VAR_MUTE, "CurrentMute");
 }
 
-static void set_mute_toggle(int do_mute) {
+static int set_mute_toggle(int do_mute) {
+	if (output_set_mute(do_mute)) return -1;
 	replace_var(CONTROL_VAR_MUTE, do_mute ? "1" : "0");
-	output_set_mute(do_mute);
+	return 0;
 }
 
 static int set_mute(struct action_event *event) {
+	if (validate_audio_channel(event)) return -1;
 	const char *value = upnp_get_string(event, "DesiredMute");
+	if (value == NULL) return -1;
+	int do_mute;
+	if (!strcmp(value, "1") || !strcmp(value, "true") || !strcmp(value, "yes"))
+		do_mute = 1;
+	else if (!strcmp(value, "0") || !strcmp(value, "false") || !strcmp(value, "no"))
+		do_mute = 0;
+	else {
+		upnp_set_error(event, UPNP_SOAP_E_INVALID_ARGS, "Invalid DesiredMute");
+		return -1;
+	}
 	service_lock();
-	const int do_mute = atoi(value);
-	set_mute_toggle(do_mute);
-	replace_var(CONTROL_VAR_MUTE, do_mute ? "1" : "0");
+	int rc = set_mute_toggle(do_mute);
 	service_unlock();
-	return 0;
+	if (rc) upnp_set_error(event, 601, "Mute unavailable in fixed-volume mode");
+	return rc;
 }
 
 static int get_volume(struct action_event *event)
 {
-	/* FIXME - Channel */
+	if (validate_audio_channel(event)) return -1;
 	return cmd_obtain_variable(event, CONTROL_VAR_VOLUME,
 				   "CurrentVolume");
 }
@@ -607,23 +649,35 @@ static float change_volume_decibel(float raw_decibel) {
 }
 
 static int set_volume_db(struct action_event *event) {
-	const char *str_decibel_in = upnp_get_string(event, "DesiredVolume");
+	if (validate_audio_channel(event)) return -1;
+	long units;
+	if (read_integer_argument(event, "DesiredVolume", &units)) return -1;
+	if (units < volume_db_range.min) units = volume_db_range.min;
+	if (units > volume_db_range.max) units = volume_db_range.max;
+	/* RenderingControl VolumeDB uses signed units of 1/256 dB. */
 	service_lock();
-	float raw_decibel_in = atof(str_decibel_in);
-	float decibel = change_volume_decibel(raw_decibel_in);
-
-	output_set_volume(exp(decibel / 20 * log(10)));
+	float decibel = volume_level_to_decibel(volume_decibel_to_level(units / 256.0f));
+	if (output_set_volume(exp(decibel / 20 * log(10)))) {
+		service_unlock();
+		upnp_set_error(event, 601, "Unable to set output volume");
+		return -1;
+	}
+	change_volume_decibel(decibel);
 	service_unlock();
 
 	return 0;
 }
 
 static int set_volume(struct action_event *event) {
-	const char *volume = upnp_get_string(event, "DesiredVolume");
+	if (validate_audio_channel(event)) return -1;
+	long requested;
+	if (read_integer_argument(event, "DesiredVolume", &requested)) return -1;
+	if (requested < volume_range.min) requested = volume_range.min;
+	if (requested > volume_range.max) requested = volume_range.max;
+	int volume_level = (int)requested;
+	char volume[16];
+	snprintf(volume, sizeof(volume), "%d", volume_level);
 	service_lock();
-	int volume_level = atoi(volume);  // range 0..100
-	if (volume_level < volume_range.min) volume_level = volume_range.min;
-	if (volume_level > volume_range.max) volume_level = volume_range.max;
 	const float decibel = volume_level_to_decibel(volume_level);
 
 	char db_volume[10];
@@ -631,8 +685,12 @@ static int set_volume(struct action_event *event) {
 
 	const double fraction = exp(decibel / 20 * log(10));
 
+	if (output_set_volume(fraction)) {
+		service_unlock();
+		upnp_set_error(event, 601, "Unable to set output volume");
+		return -1;
+	}
 	change_volume(volume, db_volume);
-	output_set_volume(fraction);
 	set_mute_toggle(volume_level == 0);
 	service_unlock();
 
@@ -641,13 +699,14 @@ static int set_volume(struct action_event *event) {
 
 static int get_volume_db(struct action_event *event)
 {
-	/* FIXME - Channel */
+	if (validate_audio_channel(event)) return -1;
+	/* The SCPD and RenderingControl specification both name this output CurrentVolume. */
 	return cmd_obtain_variable(event, CONTROL_VAR_VOLUME_DB,
-				   "CurrentVolumeDB");
+				   "CurrentVolume");
 }
 
 static int get_volume_dbrange(struct action_event *event) {
-	// Ignoring instanceID and Channel
+	if (validate_audio_channel(event)) return -1;
 	char minval[16];
 	snprintf(minval, sizeof(minval), "%lld", volume_db_range.min);
 	upnp_add_response(event, "MinValue", minval);
@@ -776,17 +835,23 @@ struct service *upnp_control_get_service(void) {
 	return &control_service_;
 }
 
-void upnp_control_init(struct upnp_device *device) {
-	struct service *service = upnp_control_get_service();
-
-	// Set initial volume.
+void upnp_control_read_initial_volume(void) {
+	upnp_control_get_service();
+	// Query the output backend, including an optional external ALSA mixer.
+	int is_muted = 0;
+	if (output_get_mute(&is_muted) == 0)
+		replace_var(CONTROL_VAR_MUTE, is_muted ? "1" : "0");
 	float volume_fraction = 0;
-	if (output_get_volume(&volume_fraction) == 0) {
+	if (output_get_volume(&volume_fraction) == 0 && volume_fraction > 0) {
 		Log_info("control", "Output initial volume is %f; setting "
 			 "control variables accordingly.", volume_fraction);
 		change_volume_decibel(20 * log(volume_fraction) / log(10));
 	}
+}
 
+void upnp_control_init(struct upnp_device *device) {
+	struct service *service = upnp_control_get_service();
+	pthread_mutex_lock(&control_mutex);
 	assert(service->last_change == NULL);
 	service->last_change =
 		UPnPLastChangeCollector_new(service->variable_container,
@@ -801,6 +866,7 @@ void upnp_control_init(struct upnp_device *device) {
 					   CONTROL_VAR_AAT_INSTANCE_ID);
 	UPnPLastChangeCollector_add_ignore(service->last_change,
 					   CONTROL_VAR_AAT_PRESET_NAME);
+	pthread_mutex_unlock(&control_mutex);
 }
 
 void upnp_control_register_variable_listener(variable_change_listener_t cb,

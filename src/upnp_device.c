@@ -76,7 +76,8 @@ int upnp_add_response(struct action_event *event,
 	int rc = UpnpAddToActionResponse(&actionResult, actionName,
 				     event->service->service_type, key, value);
 	if (rc != UPNP_E_SUCCESS) {
-		/* report custom error */
+		/* Preserve failure even if the action handler returns success. */
+		event->status = -1;
 		UpnpString *errorMessage = UpnpString_new();
 		UpnpString_set_String(errorMessage, UpnpGetErrorMessage(rc));
 		UpnpActionRequest_set_ActionResult(event->request, NULL);
@@ -119,7 +120,7 @@ void upnp_set_error(struct action_event *event, int error_code,
 	va_end(ap);
 
 	UpnpActionRequest_set_ActionResult(event->request, NULL);
-	UpnpActionRequest_set_ErrCode(event->request, UPNP_SOAP_E_ACTION_FAILED);
+	UpnpActionRequest_set_ErrCode(event->request, error_code);
 	UpnpString *errStr = UpnpString_new();
 	UpnpString_set_String(errStr, buffer);
 	UpnpActionRequest_set_ErrStr(event->request, errStr);
@@ -182,7 +183,29 @@ static int handle_subscription_request(struct upnp_device *priv,
 	int result = -1;
 	pthread_mutex_lock(&(priv->device_mutex));
 
-	// There is really only one variable evented: LastChange
+	/* ConnectionManager uses ordinary evented state variables, not LastChange. */
+	if (!srv->event_xml_ns) {
+		int count = 0, n = 0;
+		const struct var_meta *meta = VariableContainer_get_meta(srv->variable_container, &count);
+		const char **names = g_new0(const char *, count);
+		const char **values = g_new0(const char *, count);
+		pthread_mutex_lock(srv->service_mutex);
+		for (int i = 0; i < count; ++i) {
+			if (meta[i].sendevents != EV_YES) continue;
+			names[n] = meta[i].name;
+			values[n++] = xmlescape(VariableContainer_get(srv->variable_container, i, NULL), 0);
+		}
+		pthread_mutex_unlock(srv->service_mutex);
+		rc = UpnpAcceptSubscription(priv->device_handle, udn, serviceId, names, values, n,
+		                            UpnpSubscriptionRequest_get_SID_cstr(sr_event));
+		for (int i = 0; i < n; ++i) free((char *)values[i]);
+		g_free(names); g_free(values);
+		pthread_mutex_unlock(&priv->device_mutex);
+		if (rc != UPNP_E_SUCCESS) Log_error("upnp", "ConnectionManager subscription: %s (%d)", UpnpGetErrorMessage(rc), rc);
+		return rc == UPNP_E_SUCCESS ? 0 : -1;
+	}
+
+	// AVTransport and RenderingControl use LastChange.
 	const char *eventvar_names[] = {
 		"LastChange",
 		NULL
@@ -205,7 +228,11 @@ static int handle_subscription_request(struct upnp_device *priv,
 		// Send over all variables except "LastChange" itself. Also all
 		// A_ARG_TYPE variables are not evented.
 		if (value && strcmp("LastChange", name) != 0
-		    && strncmp("A_ARG_TYPE_", name, strlen("A_ARG_TYPE_")) != 0) {
+		    && strncmp("A_ARG_TYPE_", name, strlen("A_ARG_TYPE_")) != 0
+		    && strcmp("RelativeTimePosition", name) != 0
+		    && strcmp("AbsoluteTimePosition", name) != 0
+		    && strcmp("RelativeCounterPosition", name) != 0
+		    && strcmp("AbsoluteCounterPosition", name) != 0) {
 			UPnPLastChangeBuilder_add(builder, name, value);
 		}
 	}
@@ -239,11 +266,12 @@ int upnp_device_notify(struct upnp_device *device,
                        const char **varnames,
                        const char **varvalues, int varcount)
 {
-        UpnpNotify(device->device_handle,
-                   device->upnp_device_descriptor->udn, serviceID,
-		   varnames, varvalues, varcount);
-
-	return 0;
+	int rc = UpnpNotify(device->device_handle,
+	                    device->upnp_device_descriptor->udn, serviceID,
+	                    varnames, varvalues, varcount);
+	if (rc != UPNP_E_SUCCESS)
+		Log_error("upnp", "NOTIFY %s failed: %s (%d)", serviceID, UpnpGetErrorMessage(rc), rc);
+	return rc;
 }
 
 
@@ -313,11 +341,11 @@ static int handle_action_request(struct upnp_device *priv,
 	// event implicitly when calling UPnPLastChangeCollector_finish() below.
 	// It would be good to enqueue the upnp_device_notify() after
 	// the action event is finished.
-	if (event_service->last_change) {
-		pthread_mutex_lock(event_service->service_mutex);
-		UPnPLastChangeCollector_start(event_service->last_change);
-		pthread_mutex_unlock(event_service->service_mutex);
-	}
+	pthread_mutex_lock(event_service->service_mutex);
+	struct upnp_last_change_collector *collector = event_service->last_change;
+	if (collector)
+		UPnPLastChangeCollector_start(collector);
+	pthread_mutex_unlock(event_service->service_mutex);
 
 #ifdef ENABLE_ACTION_LOGGING
 	{
@@ -341,7 +369,7 @@ static int handle_action_request(struct upnp_device *priv,
                 event.device = priv;
 
 		rc = (event_action->callback) (&event);
-		if (rc == 0) {
+		if (rc == 0 && event.status == 0) {
 			UpnpActionRequest_set_ErrCode(event.request, UPNP_E_SUCCESS);
 #ifdef ENABLE_ACTION_LOGGING
 			if (UpnpActionRequest_get_ActionResult(ar_event)) {
@@ -356,9 +384,16 @@ static int handle_action_request(struct upnp_device *priv,
 					 UpnpActionRequest_get_ActionName_cstr(ar_event));
 			}
 #endif
+		} else {
+			/* Do not turn a failed action into an empty success response. */
+			if (UpnpActionRequest_get_ErrCode(event.request) == UPNP_E_SUCCESS) {
+				upnp_set_error(&event, UPNP_SOAP_E_ACTION_FAILED,
+				               "Action failed");
+			}
+			UpnpActionRequest_set_ActionResult(event.request, NULL);
 		}
 		IXML_Document *actionResult = UpnpActionRequest_get_ActionResult(ar_event);
-		if (actionResult == NULL) {
+		if (rc == 0 && event.status == 0 && actionResult == NULL) {
 			actionResult = UpnpMakeActionResponse(actionName,
 						   event_service->service_type, 0, NULL);
 			UpnpActionRequest_set_ActionResult(event.request, actionResult);
@@ -379,12 +414,13 @@ static int handle_action_request(struct upnp_device *priv,
 			  "  DevUDN:     '%s'\n"
 			  "  ServiceID:  '%s'\n",
 			  errCode, sock, errStr, actionName, devUDN, serviceID);
-		UpnpActionRequest_set_ErrCode(ar_event, UPNP_E_SUCCESS);
+		UpnpActionRequest_set_ActionResult(ar_event, NULL);
+		UpnpActionRequest_set_ErrCode(ar_event, UPNP_SOAP_E_ACTION_FAILED);
 	}
 
-	if (event_service->last_change) {   // See comment above.
+	if (collector) {   // Match the collector captured before the action.
 		pthread_mutex_lock(event_service->service_mutex);
-		UPnPLastChangeCollector_finish(event_service->last_change);
+		UPnPLastChangeCollector_finish(collector);
 		pthread_mutex_unlock(event_service->service_mutex);
 	}
 	return 0;

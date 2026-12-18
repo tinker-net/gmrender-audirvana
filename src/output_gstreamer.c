@@ -42,6 +42,14 @@
 #include "upnp_connmgr.h"
 #include "output_module.h"
 #include "output_gstreamer.h"
+#include "dsd_output.h"
+#include "alsa_volume.h"
+
+static gchar *dsd_mode = NULL;
+static gboolean fixed_volume = FALSE;
+static gchar *alsa_mixer_name = NULL;
+static gint http_retries = 3;
+static gint http_timeout = 15;
 
 static double buffer_duration = 0.0; /* Buffer disbled by default, see #182 */
 
@@ -106,7 +114,9 @@ static void scan_mime_list(void)
 			for (guint i = 0; i < gst_caps_get_size(capabilities); i++) {
 				GstStructure* structure = gst_caps_get_structure(capabilities, i);
 
-				register_mime_type(gst_structure_get_name(structure));
+				const char *mime = gst_structure_get_name(structure);
+				if (strstr(mime, "dsd") || strstr(mime, "dff") || strstr(mime, "dsf")) continue;
+				register_mime_type(mime);
 			}
 
 			gst_caps_unref(capabilities);
@@ -120,12 +130,26 @@ static void scan_mime_list(void)
 	// "audio/" but are not explicitly supported by gstreamer. Let's just
 	// tell the controller that we can handle everything "audio/*" and hope
 	// for the best.
-	register_mime_type("audio/*");
+	/* WAV aliases explicitly required by some UPnP clients. */
+	GstElementFactory *wav = gst_element_factory_find("wavparse");
+	if (wav) {
+		register_mime_type("audio/wav");
+		register_mime_type("audio/x-wav");
+		gst_object_unref(wav);
+	}
 }
 
 static GstElement *player_ = NULL;
 static char *gsuri_ = NULL;         // locally strdup()ed
 static char *gs_next_uri_ = NULL;   // locally strdup()ed
+static char *gs_next_meta_ = NULL;
+static char *gs_pending_uri_ = NULL;
+static char *gs_pending_meta_ = NULL;
+static GMutex uri_lock_;
+static gboolean stream_seen_ = FALSE;
+static gboolean pending_started_ = FALSE;
+static gboolean pending_superseded_ = FALSE;
+static guint current_group_id_ = 0;
 static struct SongMetaData song_meta_;
 
 static output_transition_cb_t play_trans_callback_ = NULL;
@@ -137,6 +161,14 @@ struct track_time_info {
 };
 static struct track_time_info last_known_time_ = {0, 0};
 
+/* Separate user intent from temporary GStreamer buffering states. */
+enum PlaybackIntent { INTENT_STOPPED, INTENT_PLAYING, INTENT_PAUSED };
+/* Make controller state changes atomic with respect to buffering decisions.
+ * The streaming thread only takes uri_lock_. */
+static GMutex playback_lock_;
+static gint playback_intent_ = INTENT_STOPPED;
+static gint uri_changed_ = TRUE;
+
 static GstState get_current_player_state() {
 	GstState state = GST_STATE_PLAYING;
 	GstState pending = GST_STATE_NULL;
@@ -144,40 +176,86 @@ static GstState get_current_player_state() {
 	return state;
 }
 
-static int output_gstreamer_play(output_transition_cb_t callback) {
+static void clear_pending_locked(void) {
+	g_clear_pointer(&gs_pending_uri_, g_free);
+	g_clear_pointer(&gs_pending_meta_, g_free);
+	pending_started_ = FALSE;
+	pending_superseded_ = FALSE;
+}
+
+/* Keep the controller's most recent queue entry across a pipeline reset. */
+static void restore_next_locked(void) {
+	if (!pending_superseded_ && !gs_next_uri_) {
+		gs_next_uri_ = g_steal_pointer(&gs_pending_uri_);
+		gs_next_meta_ = g_steal_pointer(&gs_pending_meta_);
+	}
+	clear_pending_locked();
+}
+
+static int play_locked(output_transition_cb_t callback) {
+	g_mutex_lock(&uri_lock_);
+	char *uri = g_strdup(gsuri_);
 	play_trans_callback_ = callback;
-	if (get_current_player_state() != GST_STATE_PAUSED) {
+	g_mutex_unlock(&uri_lock_);
+	if (!uri) return -1;
+	if (g_atomic_int_get(&uri_changed_) || get_current_player_state() != GST_STATE_PAUSED) {
 		if (gst_element_set_state(player_, GST_STATE_READY) ==
 		    GST_STATE_CHANGE_FAILURE) {
 			Log_error("gstreamer", "setting play state failed (1)");
-			// Error, but continue; can't get worse :)
+			g_atomic_int_set(&playback_intent_, INTENT_STOPPED);
+			g_free(uri);
+			return -1;
 		}
-		g_object_set(G_OBJECT(player_), "uri", gsuri_, NULL);
+		g_mutex_lock(&uri_lock_);
+		restore_next_locked();
+		stream_seen_ = FALSE;
+		current_group_id_ = 0;
+		g_mutex_unlock(&uri_lock_);
+		g_object_set(G_OBJECT(player_), "uri", uri, NULL);
+		last_known_time_ = (struct track_time_info){0, 0};
+		g_atomic_int_set(&uri_changed_, FALSE);
 	}
+	g_free(uri);
+	g_atomic_int_set(&playback_intent_, INTENT_PLAYING);
 	if (gst_element_set_state(player_, GST_STATE_PLAYING) ==
 	    GST_STATE_CHANGE_FAILURE) {
 		Log_error("gstreamer", "setting play state failed (2)");
+		g_atomic_int_set(&playback_intent_, INTENT_STOPPED);
+		g_atomic_int_set(&uri_changed_, TRUE);
 		return -1;
 	}
 	return 0;
 }
 
+static int output_gstreamer_play(output_transition_cb_t callback) {
+	g_mutex_lock(&playback_lock_);
+	int result = play_locked(callback);
+	g_mutex_unlock(&playback_lock_);
+	return result;
+}
+
 static int output_gstreamer_stop(void) {
-	if (gst_element_set_state(player_, GST_STATE_READY) ==
-	    GST_STATE_CHANGE_FAILURE) {
-		return -1;
-	} else {
-		return 0;
-	}
+	g_mutex_lock(&playback_lock_);
+	g_atomic_int_set(&playback_intent_, INTENT_STOPPED);
+	g_atomic_int_set(&uri_changed_, TRUE);
+	g_mutex_lock(&uri_lock_);
+	restore_next_locked();
+	stream_seen_ = FALSE;
+	g_mutex_unlock(&uri_lock_);
+	GstStateChangeReturn result = gst_element_set_state(player_, GST_STATE_READY);
+	g_mutex_unlock(&playback_lock_);
+	return result == GST_STATE_CHANGE_FAILURE ? -1 : 0;
 }
 
 static int output_gstreamer_pause(void) {
-	if (gst_element_set_state(player_, GST_STATE_PAUSED) ==
-	    GST_STATE_CHANGE_FAILURE) {
-		return -1;
-	} else {
-		return 0;
-	}
+	g_mutex_lock(&playback_lock_);
+	gint previous_intent = g_atomic_int_get(&playback_intent_);
+	g_atomic_int_set(&playback_intent_, INTENT_PAUSED);
+	GstStateChangeReturn result = gst_element_set_state(player_, GST_STATE_PAUSED);
+	if (result == GST_STATE_CHANGE_FAILURE)
+		g_atomic_int_set(&playback_intent_, previous_intent);
+	g_mutex_unlock(&playback_lock_);
+	return result == GST_STATE_CHANGE_FAILURE ? -1 : 0;
 }
 
 static int output_gstreamer_seek(gint64 position_nanos) {
@@ -189,23 +267,42 @@ static int output_gstreamer_seek(gint64 position_nanos) {
 	}
 }
 
-static void output_gstreamer_set_next_uri(const char *uri) {
+static void output_gstreamer_set_next_uri(const char *uri, const char *meta) {
 	Log_info("gstreamer", "Set next uri to '%s'", uri);
-	free(gs_next_uri_);
-	gs_next_uri_ = (uri && *uri) ? strdup(uri) : NULL;
+	g_mutex_lock(&uri_lock_);
+	g_clear_pointer(&gs_next_uri_, g_free);
+	g_clear_pointer(&gs_next_meta_, g_free);
+	if (!pending_superseded_ && gs_pending_uri_ && g_strcmp0(uri, gs_pending_uri_) == 0) {
+		g_free(gs_pending_meta_);
+		gs_pending_meta_ = g_strdup(meta ? meta : "");
+		g_mutex_unlock(&uri_lock_);
+		return;
+	}
+	pending_superseded_ = gs_pending_uri_ != NULL;
+	gs_next_uri_ = (uri && *uri) ? g_strdup(uri) : NULL;
+	gs_next_meta_ = gs_next_uri_ ? g_strdup(meta ? meta : "") : NULL;
+	g_mutex_unlock(&uri_lock_);
 }
 
-static void output_gstreamer_set_uri(const char *uri,
+static int output_gstreamer_set_uri(const char *uri,
 				     output_update_meta_cb_t meta_cb) {
 	Log_info("gstreamer", "Set uri to '%s'", uri);
-	free(gsuri_);
-	gsuri_ = (uri && *uri) ? strdup(uri) : NULL;
+	g_mutex_lock(&playback_lock_);
+	g_mutex_lock(&uri_lock_);
+	g_free(gsuri_);
+	gsuri_ = (uri && *uri) ? g_strdup(uri) : NULL;
+	restore_next_locked();
+	g_mutex_unlock(&uri_lock_);
+	last_known_time_ = (struct track_time_info){0, 0};
+	g_atomic_int_set(&uri_changed_, TRUE);
 	meta_update_callback_ = meta_cb;
 	SongMetaData_clear(&song_meta_);
 
-	// If already playing, update the playbin's URI
-	if (get_current_player_state() == GST_STATE_PLAYING)
-		output_gstreamer_play(play_trans_callback_);
+	int result = 0;
+	if (uri && *uri && g_atomic_int_get(&playback_intent_) == INTENT_PLAYING)
+		result = play_locked(play_trans_callback_);
+	g_mutex_unlock(&playback_lock_);
+	return result;
 }
 
 #if 0
@@ -302,6 +399,69 @@ static void MetaModify_add_tag(const GstTagList *list, const gchar *tag,
 	}
 }
 
+/* Called with playback_lock_ held. The caller delivers feedback after
+ * unlocking, since the controller can be waiting for playback_lock_. */
+static gboolean advance_at_boundary(gboolean withdrawn, enum PlayFeedback *feedback,
+                                    output_transition_cb_t *callback) {
+	gint intent = g_atomic_int_get(&playback_intent_);
+	if (intent == INTENT_STOPPED) return FALSE;
+
+	g_mutex_lock(&uri_lock_);
+	if (pending_superseded_)
+		clear_pending_locked();
+	if (!gs_pending_uri_ && gs_next_uri_) {
+		gs_pending_uri_ = g_steal_pointer(&gs_next_uri_);
+		gs_pending_meta_ = g_steal_pointer(&gs_next_meta_);
+	}
+	char *next = g_strdup(gs_pending_uri_);
+	pending_started_ = next != NULL;
+	stream_seen_ = FALSE;
+	current_group_id_ = 0;
+	*callback = play_trans_callback_;
+	g_mutex_unlock(&uri_lock_);
+
+	if (next) {
+		GstState target = intent == INTENT_PAUSED ? GST_STATE_PAUSED : GST_STATE_PLAYING;
+		GstStateChangeReturn ready = gst_element_set_state(player_, GST_STATE_READY);
+		g_object_set(player_, "uri", next, NULL);
+		g_free(next);
+		if (ready != GST_STATE_CHANGE_FAILURE &&
+		    gst_element_set_state(player_, target) != GST_STATE_CHANGE_FAILURE)
+			return FALSE;
+		*feedback = PLAY_FAILED;
+		g_mutex_lock(&uri_lock_);
+		restore_next_locked();
+		g_mutex_unlock(&uri_lock_);
+	} else {
+		*feedback = PLAY_STOPPED;
+		if (withdrawn) gst_element_set_state(player_, GST_STATE_READY);
+	}
+	g_atomic_int_set(&playback_intent_, INTENT_STOPPED);
+	g_atomic_int_set(&uri_changed_, TRUE);
+	return *callback != NULL;
+}
+
+/* Drop buffers from a withdrawn source while the bus handler resets playbin.
+ * STREAM_START is serialized with buffers on this pad. */
+static GstPadProbeReturn gate_withdrawn_audio(GstPad *pad, GstPadProbeInfo *info,
+                                             gpointer data) {
+	(void)pad;
+	gboolean *withdrawn = data;
+	if (GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
+		GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+		if (GST_EVENT_TYPE(event) == GST_EVENT_STREAM_START) {
+			guint group = 0;
+			gst_event_parse_group_id(event, &group);
+			g_mutex_lock(&uri_lock_);
+			*withdrawn = pending_superseded_ &&
+				(pending_started_ || (stream_seen_ && (!group || group != current_group_id_)));
+			g_mutex_unlock(&uri_lock_);
+		}
+		return GST_PAD_PROBE_OK;
+	}
+	return *withdrawn ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+}
+
 static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
 				gpointer data)
 {
@@ -317,24 +477,53 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
 	msgSrcName = GST_OBJECT_NAME(msgSrc);
 
 	switch (msgType) {
-	case GST_MESSAGE_EOS:
-		Log_info("gstreamer", "%s: End-of-stream", msgSrcName);
-		if (gs_next_uri_ != NULL) {
-			// If playbin does not support gapless (old
-			// versions didn't), this will trigger.
-			free(gsuri_);
-			gsuri_ = gs_next_uri_;
-			gs_next_uri_ = NULL;
-			gst_element_set_state(player_, GST_STATE_READY);
-			g_object_set(G_OBJECT(player_), "uri", gsuri_, NULL);
-			gst_element_set_state(player_, GST_STATE_PLAYING);
-			if (play_trans_callback_) {
-				play_trans_callback_(PLAY_STARTED_NEXT_STREAM);
+	case GST_MESSAGE_STREAM_START: {
+		/* about-to-finish is a prefetch signal, not a track boundary.
+		 * Commit the track only when GStreamer reports its new stream. */
+		guint group = 0;
+		gst_message_parse_group_id(msg, &group);
+		char *uri = NULL, *meta = NULL;
+		output_transition_cb_t callback = NULL;
+		enum PlayFeedback feedback = PLAY_STARTED_NEXT_STREAM;
+		gboolean withdrawn = FALSE;
+		g_mutex_lock(&playback_lock_);
+		g_mutex_lock(&uri_lock_);
+		if (g_atomic_int_get(&playback_intent_) != INTENT_STOPPED &&
+		    (!stream_seen_ || !group || group != current_group_id_)) {
+			gboolean next_started = gs_pending_uri_ && (stream_seen_ || pending_started_);
+			withdrawn = next_started && pending_superseded_;
+			if (next_started && !withdrawn) {
+				g_free(gsuri_);
+				gsuri_ = gs_pending_uri_;
+				gs_pending_uri_ = NULL;
+				uri = g_strdup(gsuri_);
+				meta = gs_pending_meta_;
+				gs_pending_meta_ = NULL;
+				pending_started_ = FALSE;
+				pending_superseded_ = FALSE;
+				callback = play_trans_callback_;
 			}
-		} else if (play_trans_callback_) {
-			play_trans_callback_(PLAY_STOPPED);
+			stream_seen_ = TRUE;
+			current_group_id_ = group;
 		}
+		g_mutex_unlock(&uri_lock_);
+		gboolean notify = withdrawn ? advance_at_boundary(TRUE, &feedback, &callback)
+		                            : uri && callback;
+		g_mutex_unlock(&playback_lock_);
+		if (notify) callback(feedback, uri, meta);
+		g_free(uri); g_free(meta);
 		break;
+	}
+	case GST_MESSAGE_EOS: {
+		Log_info("gstreamer", "%s: End-of-stream", msgSrcName);
+		enum PlayFeedback feedback;
+		output_transition_cb_t callback = NULL;
+		g_mutex_lock(&playback_lock_);
+		gboolean notify = advance_at_boundary(FALSE, &feedback, &callback);
+		g_mutex_unlock(&playback_lock_);
+		if (notify) callback(feedback, NULL, NULL);
+		break;
+	}
 
 	case GST_MESSAGE_ERROR: {
 		gchar *debug;
@@ -347,6 +536,19 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
 		g_error_free(err);
 		g_free(debug);
 
+		/* Errors are not EOS. Preserve the transport URI for a controller
+		 * retry, and ignore subsequent EOS from this failed stream. */
+		if (g_atomic_int_compare_and_exchange(&playback_intent_, INTENT_PLAYING, INTENT_STOPPED) ||
+		    g_atomic_int_compare_and_exchange(&playback_intent_, INTENT_PAUSED, INTENT_STOPPED)) {
+			g_atomic_int_set(&uri_changed_, TRUE);
+			gst_element_set_state(player_, GST_STATE_READY);
+			g_mutex_lock(&uri_lock_);
+			restore_next_locked();
+			stream_seen_ = FALSE;
+			output_transition_cb_t callback = play_trans_callback_;
+			g_mutex_unlock(&uri_lock_);
+			if (callback) callback(PLAY_FAILED, NULL, NULL);
+		}
 		break;
 	}
 	case GST_MESSAGE_STATE_CHANGED: {
@@ -383,21 +585,19 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
 		break;
 	}
 
-	case GST_MESSAGE_BUFFERING:
-        {
-                if (buffer_duration <= 0.0) break;  /* nothing to buffer */
+	case GST_MESSAGE_BUFFERING: {
+		if (buffer_duration <= 0.0) break;
+		gint percent = 0;
+		gst_message_parse_buffering(msg, &percent);
 
-                gint percent = 0;
-                gst_message_parse_buffering (msg, &percent);
-
-
-                /* Pause playback until buffering is complete. */
-                if (percent < 100)
-                        gst_element_set_state(player_, GST_STATE_PAUSED);
-                else
-                        gst_element_set_state(player_, GST_STATE_PLAYING);
+		g_mutex_lock(&playback_lock_);
+		if (g_atomic_int_get(&playback_intent_) == INTENT_PLAYING) {
+			gst_element_set_state(player_, percent < 100
+					      ? GST_STATE_PAUSED : GST_STATE_PLAYING);
+		}
+		g_mutex_unlock(&playback_lock_);
 		break;
-        }
+	}
 	default:
 		/*
 		g_print("GStreamer: %s: unhandled message type %d (%s)\n",
@@ -440,6 +640,16 @@ static GOptionEntry option_entries[] = {
         { "gstout-buffer-duration", 0, 0, G_OPTION_ARG_DOUBLE, &buffer_duration,
           "The size of the buffer in seconds. Set to zero to disable buffering.",
           NULL },
+        { "gstout-dsd-mode", 0, 0, G_OPTION_ARG_STRING, &dsd_mode,
+          "DSD output: off, native or dop (requires DFF parser; direct ALSA)", NULL },
+        { "gstout-fixed-volume", 0, 0, G_OPTION_ARG_NONE, &fixed_volume,
+          "Disable digital attenuation and resampling; use external volume control", NULL },
+        { "gstout-alsa-mixer-control", 0, 0, G_OPTION_ARG_STRING, &alsa_mixer_name,
+          "ALSA mixer name to control volume while keeping GStreamer at unity", NULL },
+        { "gstout-http-retries", 0, 0, G_OPTION_ARG_INT, &http_retries,
+          "Bounded souphttpsrc retries (0 disables)", NULL },
+        { "gstout-http-timeout", 0, 0, G_OPTION_ARG_INT, &http_timeout,
+          "HTTP I/O timeout in seconds", NULL },
         { "gstout-initial-volume-db", 0, 0, G_OPTION_ARG_DOUBLE, &initial_db,
           "GStreamer initial volume in decibel (e.g. 0.0 = max; -6 = 1/2 max) ",
 	  NULL },
@@ -492,6 +702,13 @@ static int output_gstreamer_get_position(gint64 *track_duration,
 }
 
 static int output_gstreamer_get_volume(float *v) {
+	if (gm_alsa_volume_enabled()) {
+		double fraction;
+		if (gm_alsa_volume_get(&fraction)) return -1;
+		*v = (float)fraction;
+		return 0;
+	}
+	if (fixed_volume) { *v = 1.0f; return 0; }
 	double volume;
 	g_object_get(player_, "volume", &volume, NULL);
 	Log_info("gstreamer", "Query volume fraction: %f", volume);
@@ -499,40 +716,51 @@ static int output_gstreamer_get_volume(float *v) {
 	return 0;
 }
 static int output_gstreamer_set_volume(float value) {
+	if (gm_alsa_volume_enabled()) return gm_alsa_volume_set(value);
+	if (fixed_volume) return value == 1.0f ? 0 : -1;
 	Log_info("gstreamer", "Set volume fraction to %f", value);
 	g_object_set(player_, "volume", (double) value, NULL);
 	return 0;
 }
 static int output_gstreamer_get_mute(int *m) {
+	if (gm_alsa_volume_enabled()) return gm_alsa_mute_get(m);
+	if (fixed_volume) { *m = 0; return 0; }
 	gboolean val;
 	g_object_get(player_, "mute", &val, NULL);
 	*m = val;
 	return 0;
 }
 static int output_gstreamer_set_mute(int m) {
+	if (gm_alsa_volume_enabled()) return gm_alsa_mute_set(m);
+	if (fixed_volume) return m == 0 ? 0 : -1;
 	Log_info("gstreamer", "Set mute to %s", m ? "on" : "off");
 	g_object_set(player_, "mute", (gboolean) m, NULL);
 	return 0;
 }
 
 static void prepare_next_stream(GstElement *obj, gpointer userdata) {
-	(void)obj;
 	(void)userdata;
-
-	Log_info("gstreamer", "about-to-finish cb: setting uri %s",
-		 gs_next_uri_);
-	free(gsuri_);
-	gsuri_ = gs_next_uri_;
-	gs_next_uri_ = NULL;
-	if (gsuri_ != NULL) {
-		g_object_set(G_OBJECT(player_), "uri", gsuri_, NULL);
-		if (play_trans_callback_) {
-			// TODO(hzeller): can we figure out when we _actually_
-			// start playing this ? there are probably a couple
-			// of seconds between now and actual start.
-			play_trans_callback_(PLAY_STARTED_NEXT_STREAM);
-		}
+	g_mutex_lock(&uri_lock_);
+	if (g_atomic_int_get(&playback_intent_) != INTENT_STOPPED &&
+	    gs_next_uri_ && !gs_pending_uri_) {
+		gs_pending_uri_ = gs_next_uri_;
+		gs_pending_meta_ = gs_next_meta_;
+		gs_next_uri_ = NULL; gs_next_meta_ = NULL;
+		Log_info("gstreamer", "Prefetch next URI %s", gs_pending_uri_);
+		g_object_set(obj, "uri", gs_pending_uri_, NULL);
 	}
+	g_mutex_unlock(&uri_lock_);
+}
+
+static void configure_http_source(GstElement *playbin, GstElement *source, gpointer unused) {
+	(void)playbin; (void)unused;
+	GstElementFactory *factory = gst_element_get_factory(source);
+	if (!factory || strcmp(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)), "souphttpsrc") != 0) return;
+	GObjectClass *klass = G_OBJECT_GET_CLASS(source);
+	if (g_object_class_find_property(klass, "retries"))
+		g_object_set(source, "retries", http_retries, NULL);
+	if (g_object_class_find_property(klass, "timeout"))
+		g_object_set(source, "timeout", (guint)http_timeout, NULL);
 }
 
 static int output_gstreamer_init(void)
@@ -540,6 +768,42 @@ static int output_gstreamer_init(void)
 	GstBus *bus;
 
 	SongMetaData_init(&song_meta_);
+	const gboolean native = dsd_mode && !strcmp(dsd_mode, "native");
+	const gboolean dop = dsd_mode && !strcmp(dsd_mode, "dop");
+	if (dsd_mode && !native && !dop && strcmp(dsd_mode, "off")) {
+		Log_error("gstreamer", "Invalid DSD mode: %s", dsd_mode); return 1;
+	}
+	if (http_retries < 0 || http_retries > 10 || http_timeout <= 0 || http_timeout > 300) {
+		Log_error("gstreamer", "Invalid HTTP retry or timeout setting"); return 1;
+	}
+	if (native || dop) {
+		guint major, minor, micro, nano;
+		gst_version(&major, &minor, &micro, &nano);
+		if (major < 1 || (major == 1 && minor < 24)) {
+			Log_error("gstreamer", "DSD requires GStreamer >= 1.24"); return 1;
+		}
+		GstElementFactory *parser = gst_element_factory_find("dffparse");
+		if (!parser) { Log_error("gstreamer", "DSD requires dffparse (see installation guide)"); return 1; }
+		gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE(parser), GST_RANK_PRIMARY + 100);
+		gst_object_unref(parser);
+		/* Disallow the common libav DSD-to-PCM decoder paths. */
+		const char *decoders[] = {"avdec_dsd_lsbf", "avdec_dsd_msbf", "avdec_dsd_lsbf_planar", "avdec_dsd_msbf_planar", NULL};
+		for (int i = 0; decoders[i]; ++i) {
+			GstPluginFeature *f = gst_registry_lookup_feature(gst_registry_get(), decoders[i]);
+			if (f) { gst_plugin_feature_set_rank(f, GST_RANK_NONE); gst_object_unref(f); }
+		}
+		fixed_volume = TRUE;
+	}
+	if (fixed_volume && (!audio_sink || strcmp(audio_sink, "alsasink") || !audio_device || strncmp(audio_device, "hw:", 3) || audio_pipe || initial_db != 0.0)) {
+		Log_error("gstreamer", "Fixed/DSD mode requires explicit alsasink, hw: device and unity gain"); return 1;
+	}
+	if (alsa_mixer_name && *alsa_mixer_name) {
+		if (!fixed_volume || !audio_device ||
+		    gm_alsa_volume_init(audio_device, alsa_mixer_name)) {
+			Log_error("gstreamer", "ALSA mixer control requires fixed volume and a valid hw: mixer");
+			return 1;
+		}
+	}
 	scan_mime_list();
 
 #if (GST_VERSION_MAJOR < 1)
@@ -571,6 +835,11 @@ static int output_gstreamer_init(void)
 			 "Buffering disabled (--gstout-buffer-duration)");
         }
 
+	if (fixed_volume) {
+		/* AUDIO | NATIVE_AUDIO: do not insert volume, resample or convert. */
+		g_object_set(player_, "flags", 0x02 | 0x20 | (buffer_duration > 0 ? 0x100 : 0), NULL);
+	}
+	g_signal_connect(player_, "source-setup", G_CALLBACK(configure_http_source), NULL);
 	bus = gst_pipeline_get_bus(GST_PIPELINE(player_));
 	gst_bus_add_watch(bus, my_bus_callback, NULL);
 	gst_object_unref(bus);
@@ -592,11 +861,20 @@ static int output_gstreamer_init(void)
 		if (sink == NULL) {
 		  Log_error("gstreamer", "Couldn't create sink '%s'",
 			    audio_sink);
+		  return 1; /* Never silently fall back to a different output. */
 		} else {
 		  if (audio_device != NULL) {
 		    g_object_set (G_OBJECT(sink), "device", audio_device, NULL);
 		  }
-		  g_object_set (G_OBJECT (player_), "audio-sink", sink, NULL);
+		  if (native || dop) {
+		    GstElement *bin = gm_dsd_sink_new(sink, dop);
+		    if (!bin) { Log_error("gstreamer", "Cannot construct DSD output"); return 1; }
+		    gst_object_ref_sink(bin);
+		    g_object_set(player_, "audio-sink", bin, NULL);
+		    gst_object_unref(bin);
+		  } else {
+		    g_object_set (G_OBJECT (player_), "audio-sink", sink, NULL);
+		  }
 		}
 	}
 	if (audio_pipe != NULL) {
@@ -605,11 +883,29 @@ static int output_gstreamer_init(void)
 		sink = gst_parse_bin_from_description(audio_pipe, TRUE, NULL);
 
 		if (sink == NULL) {
-			Log_error("gstreamer", "Could not create pipeline.");
+			Log_error("gstreamer", "Could not create audio pipeline.");
+			return 1;
 		} else {
 			g_object_set (G_OBJECT (player_), "audio-sink", sink, NULL);
 		}
 	}
+	if (!audio_sink && !audio_pipe) {
+		GstElement *sink = gst_element_factory_make("autoaudiosink", NULL);
+		if (sink) g_object_set(player_, "audio-sink", sink, NULL);
+	}
+	GstElement *configured_sink = NULL;
+	g_object_get(player_, "audio-sink", &configured_sink, NULL);
+	if (configured_sink) {
+		GstPad *pad = gst_element_get_static_pad(configured_sink, "sink");
+		if (pad) {
+			gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+			                      GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST,
+			                  gate_withdrawn_audio, g_new0(gboolean, 1), g_free);
+			gst_object_unref(pad);
+		}
+		gst_object_unref(configured_sink);
+	}
+
 	if (video_sink != NULL) {
 		GstElement *sink = NULL;
 		Log_info("gstreamer", "Setting video sink to %s", video_sink);
@@ -631,11 +927,36 @@ static int output_gstreamer_init(void)
 	if (gst_element_set_state(player_, GST_STATE_READY) ==
 	    GST_STATE_CHANGE_FAILURE) {
 		Log_error("gstreamer", "Error: pipeline doesn't become ready.");
+		return 1;
 	}
 
+	if (native || dop) {
+		GstElement *sink = NULL;
+		g_object_get(player_, "audio-sink", &sink, NULL);
+		/* Open the real ALSA device before querying its caps; a closed
+		 * alsasink only reports the broad pad template. */
+		gboolean ready = sink && gst_element_set_state(sink, GST_STATE_READY) != GST_STATE_CHANGE_FAILURE;
+		if (ready) ready = gst_element_get_state(sink, NULL, NULL, 3 * GST_SECOND) == GST_STATE_CHANGE_SUCCESS;
+		GstPad *pad = ready ? gst_element_get_static_pad(sink, "sink") : NULL;
+		GstCaps *test = gst_caps_from_string("audio/x-dsd,format=DSDU8,layout=interleaved,reversed-bytes=false,rate=352800,channels=2");
+		GstCaps *caps = pad ? gst_pad_query_caps(pad, test) : NULL;
+		gboolean capable = caps && !gst_caps_is_empty(caps);
+		if (caps) gst_caps_unref(caps);
+		gst_caps_unref(test);
+		if (pad) gst_object_unref(pad);
+		if (sink) {
+			gst_element_set_state(sink, GST_STATE_NULL);
+			gst_object_unref(sink);
+		}
+		if (!capable) { Log_error("gstreamer", "Selected output does not advertise DSD64 path"); return 1; }
+		register_mime_type("audio/dff");
+		register_mime_type("audio/x-dff");
+		Log_info("gstreamer", "Experimental DFF output: %s; GStreamer gain fixed", dsd_mode);
+	}
 	g_signal_connect(G_OBJECT(player_), "about-to-finish",
 			 G_CALLBACK(prepare_next_stream), NULL);
-	output_gstreamer_set_mute(0);
+	/* Preserve external ALSA mixer mute state on startup. */
+	if (!gm_alsa_volume_enabled()) output_gstreamer_set_mute(0);
 	if (initial_db < 0) {
 		output_gstreamer_set_volume(exp(initial_db / 20 * log(10)));
 	}
