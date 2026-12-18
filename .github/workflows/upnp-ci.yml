@@ -2,9 +2,9 @@ name: Build and UPnP smoke test
 
 on:
   push:
-    branches: [master, audirvana-compat, fix/audirvana-dsd-streaming]
+    branches: [master]
   pull_request:
-    branches: [master, preview-0.2, audirvana-compat]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
