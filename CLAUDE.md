@@ -9,7 +9,11 @@ renderer UPnP para Audirvāna (salida PCM/DSD, mezclador ALSA opcional, instalad
 - **SO:** DietPi sobre Debian 13 (Trixie), 64 bits.
 - **DAC:** Topping E30 II Lite, dispositivo ALSA `hw:CARD=Lite,DEV=0`.
   DSD nativo; el volumen se controla con el mezclador ALSA del propio DAC.
-- **Servicio en marcha:** `gmrender-audirvana`
+- **Renderer activo desde el 2026-12-18: Sutge-Render** (repo `~/Sutge-Render`,
+  servicio `sutge-render`, habilitado al arrancar). Ver su `CLAUDE.md`.
+- **Este renderer queda de reserva:** servicio `gmrender-audirvana` parado y
+  deshabilitado. Solo uno puede usar el DAC a la vez. Para volver a él:
+  `sudo systemctl disable --now sutge-render && sudo systemctl start gmrender-audirvana`.
   - Instalado en `/opt/gmrender-audirvana`.
   - Configuración en `/etc/default/gmrender-audirvana`.
 - El `gmediarender` original de DietPi sigue instalado pero **parado**
@@ -17,7 +21,7 @@ renderer UPnP para Audirvāna (salida PCM/DSD, mezclador ALSA opcional, instalad
 - Se trabaja como usuario `dietpi` (grupo `audio`). Sin root, salvo para
   operaciones sobre servicios. `sudo` funciona sin contraseña (por defecto en
   DietPi); el registro se lee con `sudo journalctl -u gmrender-audirvana`.
-- La unidad systemd en marcha usa `--friendly-name=HWW-RPiDSK`.
+- La unidad systemd de gmrender usa `--friendly-name=HWW-RPiDSK`.
 
 ## Actualizar el servicio con un binario nuevo
 
