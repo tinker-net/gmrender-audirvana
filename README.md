@@ -10,7 +10,9 @@ reviewed through automated CI and hands-on tests on a Raspberry Pi running
 DietPi/Debian Trixie with a Topping D10s USB DAC. The actual D10s reported
 `DSD_U32_BE` at 88,200 Hz with two channels during DSD64 playback;
 PCM playback, UPnP volume via ALSA, and repeated PCM-to-DSD changes have
-also been observed working. These results do **not** establish general
+also been observed working. The same build also runs on a second DietPi
+system (Raspberry Pi 4, Topping E30 II Lite) in native DSD mode with ALSA
+mixer volume. These results do **not** establish general
 compatibility, gapless performance on real albums, unattended long-run
 stability or bit-perfect output under DAC attenuation.
 
@@ -19,8 +21,11 @@ The installer builds a separate service at `/opt/gmrender-audirvana`,
 does not overwrite the original gmediarender installation, and provides
 a command to switch back to the original renderer.
 
-The tested development branch is **`preview-0.2`**; the repository's
-`master` branch tracks the original gmrender-resurrect base. This project
+**Branch:** everything lives on **`master`**, which is gmrender-resurrect
+0.3.1 plus the changes described here. The former development branches
+(`preview-0.1`, `preview-0.2`, `audirvana-compat`,
+`fix/audirvana-playback-consistency`, `fix/audirvana-dsd-streaming`) are
+fully contained in `master`. This project
 is not affiliated with or endorsed by Audirvāna or the upstream maintainer.
 The original open-source license and attributions are retained.
 

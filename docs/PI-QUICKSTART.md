@@ -24,28 +24,35 @@ before switching; do **not** assume `gmediarender.service` exists.
 ## Install once (Debian / DietPi with GStreamer >= 1.24 for DSD)
 
 ```sh
-git clone -b fix/audirvana-dsd-streaming https://github.com/tinker-net/gmrender-audirvana.git
+git clone https://github.com/tinker-net/gmrender-audirvana.git
 cd gmrender-audirvana
 sh scripts/install-pi.sh "hw:CARD=D10s,DEV=0" native
 ```
 
-You can replace the ALSA device name using `aplay -l`. To use the experimental
+Replace the ALSA device with your DAC's name from `aplay -l`
+(for example `hw:CARD=Lite,DEV=0` for a Topping E30 II Lite). To use the experimental
 DoP output, select `dop` instead of `native`. To omit DSD, select `off`.
 
 The installer prepares a new unprivileged service but **does not stop or
 enable/disable the original service**. The new service is not started yet.
 
-## Optional ALSA volume control (Topping D10s)
+## Optional ALSA volume control
 
 The native DSD mode keeps GStreamer processing at unity. By default, UPnP
 volume requests other than 100% are refused (UPnP 601) because changing
 GStreamer volume could corrupt native DSD data. You can explicitly route
 UPnP volume and mute to the DAC's ALSA mixer instead:
 
+Find the control name with `amixer -c <card> scontrols`, then set it:
+
 ```sh
-# Example for the D10s; the trailing space is part of the control name:
+# Topping D10s (the trailing space is part of the control name):
 amixer -c D10s sget 'D10s '
-printf 'GM_ALSA_MIXER_CONTROL="D10s "\\n' >> /etc/default/gmrender-audirvana
+printf 'GM_ALSA_MIXER_CONTROL="D10s "\n' >> /etc/default/gmrender-audirvana
+
+# Topping E30 II Lite:
+amixer -c Lite sget 'E30 II Lite'
+printf 'GM_ALSA_MIXER_CONTROL="E30 II Lite"\n' >> /etc/default/gmrender-audirvana
 ```
 
 The systemd service passes this configuration through
@@ -63,6 +70,18 @@ attenuator, nor does its presence guarantee bit-perfect output at
 attenuated levels or volume support with native DSD.** Test both on your
 particular DAC. Leave `GM_ALSA_MIXER_CONTROL` unset to preserve the
 fixed-volume path and use external volume control.
+
+## Update
+
+```sh
+cd gmrender-audirvana
+git pull --ff-only
+sh scripts/install-pi.sh "hw:CARD=Lite,DEV=0" native   # your device and mode
+```
+
+`/etc/default/gmrender-audirvana` is kept, but the installer rewrites
+`/etc/systemd/system/gmrender-audirvana.service`. Reapply any local edits
+to that unit afterwards (for example a custom `--friendly-name`).
 
 ## Switch in one command
 
