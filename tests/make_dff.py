@@ -6,8 +6,8 @@ import sys
 def chunk(tag, payload):
     return tag + struct.pack(">Q", len(payload)) + payload + b"\0" * (len(payload) % 2)
 
-def fixture(path, provisional=False):
-    prop = b"SND " + chunk(b"FS  ", struct.pack(">I", 2822400))
+def fixture(path, provisional=False, rate=2822400):
+    prop = b"SND " + chunk(b"FS  ", struct.pack(">I", rate))
     prop += chunk(b"CHNL", struct.pack(">H", 2) + b"SLFTSRGT")
     prop += chunk(b"CMPR", b"DSD " + bytes([3]) + b"DSD")
     # 100 ms; known bit-pattern, only use with a simulated output.
@@ -20,4 +20,5 @@ def fixture(path, provisional=False):
         file.write(dff)
 
 if __name__ == "__main__":
-    fixture(sys.argv[1], "--provisional" in sys.argv[2:])
+    rates = [int(a.split("=", 1)[1]) for a in sys.argv[2:] if a.startswith("--rate=")]
+    fixture(sys.argv[1], "--provisional" in sys.argv[2:], rates[0] if rates else 2822400)

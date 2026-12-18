@@ -46,6 +46,8 @@ jobs:
           python3 tests/make_dff.py /tmp/gmrender-provisional.dff --provisional
           cc -Wall -Wextra -o /tmp/dff-pipeline tests/dff_pipeline.c src/dsd_output.c $(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-base-1.0)
           /tmp/dff-pipeline file:///tmp/gmrender-fixture.dff
+          python3 tests/make_dff.py /tmp/gmrender-dsd512.dff --rate=22579200
+          /tmp/dff-pipeline file:///tmp/gmrender-dsd512.dff 22579200
           python3 tests/dff_http_server.py /tmp/gmrender-fixture.dff --provisional /tmp/gmrender-provisional.dff --port=49801 > /tmp/dff-http.log 2>&1 &
           http_pid=$!
           trap 'kill "$http_pid" 2>/dev/null || true; cat /tmp/dff-http.log' EXIT

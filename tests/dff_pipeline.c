@@ -1,15 +1,21 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "../src/dsd_output.h"
 #include <gst/app/gstappsink.h>
+#include <stdlib.h>
 #include <string.h>
+
+static int dsd_fs = 2822400;  /* DSD64 */
 
 static void test_dff(const char *uri, gboolean dop) {
     GstElement *player = gst_element_factory_make("playbin",NULL);
     GstElement *sink = gst_element_factory_make("appsink",NULL);
     g_assert_nonnull(player); g_assert_nonnull(sink);
-    GstCaps *caps = gst_caps_from_string(dop ?
-        "audio/x-raw,format=S32LE,layout=interleaved,rate=176400,channels=2" :
-        "audio/x-dsd,format=DSDU32BE,layout=interleaved,reversed-bytes=false,rate=352800,channels=2");
+    /* DSD bit rate per channel: bytes/s = fs/8; DoP frames/s = fs/16. */
+    gchar *description = dop ?
+        g_strdup_printf("audio/x-raw,format=S32LE,layout=interleaved,rate=%d,channels=2", dsd_fs / 16) :
+        g_strdup_printf("audio/x-dsd,format=DSDU32BE,layout=interleaved,reversed-bytes=false,rate=%d,channels=2", dsd_fs / 8);
+    GstCaps *caps = gst_caps_from_string(description);
+    g_free(description);
     gst_app_sink_set_caps(GST_APP_SINK(sink),caps);
     gst_caps_unref(caps);
     g_object_set(sink,"sync",FALSE,NULL);
@@ -63,7 +69,8 @@ static void test_dff(const char *uri, gboolean dop) {
 }
 int main(int argc,char **argv) {
     gst_init(&argc,&argv);
-    g_assert_cmpint(argc,==,2);
+    g_assert_true(argc == 2 || argc == 3);
+    if (argc == 3) dsd_fs = atoi(argv[2]);  /* e.g. 22579200 for DSD512 */
     GstElementFactory *parser = gst_element_factory_find("dffparse");
     g_assert_nonnull(parser);
     gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE(parser),GST_RANK_PRIMARY+100);

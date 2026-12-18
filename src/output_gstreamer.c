@@ -44,6 +44,7 @@
 #include "output_gstreamer.h"
 #include "dsd_output.h"
 #include "alsa_volume.h"
+#include "alsa_dsd_sink.h"
 
 static gchar *dsd_mode = NULL;
 static gboolean fixed_volume = FALSE;
@@ -857,7 +858,11 @@ static int output_gstreamer_init(void)
 		GstElement *sink = NULL;
 		Log_info("gstreamer", "Setting audio sink to %s; device=%s\n",
 			 audio_sink, audio_device ? audio_device : "");
-		sink = gst_element_factory_make (audio_sink, "sink");
+		/* Native DSD needs alsasink's DSD rates corrected (DSD256/512). */
+		if (native && strcmp(audio_sink, "alsasink") == 0)
+			sink = gm_alsa_dsd_sink_new("sink");
+		else
+			sink = gst_element_factory_make (audio_sink, "sink");
 		if (sink == NULL) {
 		  Log_error("gstreamer", "Couldn't create sink '%s'",
 			    audio_sink);
