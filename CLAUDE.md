@@ -79,8 +79,7 @@ frecuencia DSD como segundo argumento (p. ej. `22579200` para DSD512).
 Cambio de esta revisión: `SinkProtocolInfo` anuncia ahora **solo tipos `audio/*`**
 (87 en esta Pi en lugar de ~330 con vídeo, imágenes y subtítulos). Se puede
 ampliar con `--mime-filter audio,video`; `+tipo`/`-tipo` siguen funcionando.
-Instalado en el servicio el 2026-12-18 (copia del binario anterior en
-`/opt/gmrender-audirvana/bin/gmediarender.bak-20261218`).
+Instalado en el servicio el 2026-12-18.
 
 Límites conocidos: no se ha probado con Audirvāna real en esta revisión (solo
 tests de humo con `fakesink`). El README recoge las pruebas reales anteriores
